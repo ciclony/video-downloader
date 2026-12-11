@@ -15,16 +15,69 @@ const EXE: &str = if cfg!(windows) { ".exe" } else { "" };
 pub const VIDEO_FORMATS: [&str; 3] = ["MP4", "MKV", "WEBM"];
 pub const AUDIO_FORMATS: [&str; 4] = ["MP3", "M4A", "OPUS", "WAV"];
 
+pub const SUB_MODES: [&str; 3] = ["Nenhuma", "Do vídeo", "Automáticas"];
+pub const SUB_LANGS: [(&str, &str); 12] = [
+    ("pt", "Português"),
+    ("en", "Inglês"),
+    ("es", "Espanhol"),
+    ("fr", "Francês"),
+    ("de", "Alemão"),
+    ("it", "Italiano"),
+    ("ja", "Japonês"),
+    ("ko", "Coreano"),
+    ("zh", "Chinês"),
+    ("ru", "Russo"),
+    ("ar", "Árabe"),
+    ("hi", "Hindi"),
+];
+
+pub struct Entry {
+    pub title: String,
+    pub duration: String,
+    pub selected: bool,
+}
+
 pub struct Info {
     pub title: String,
     pub uploader: String,
     pub duration: String,
     pub thumbnail: Option<String>,
+    /// Language codes of the uploader's own subtitles and of the automatic captions.
+    pub subs: Vec<String>,
+    pub auto_subs: Vec<String>,
+    /// `Some` when the link is a playlist, in playlist order.
+    pub entries: Option<Vec<Entry>>,
+}
+
+impl Info {
+    pub fn has_sub(&self, mode: &str, lang: &str) -> bool {
+        if mode != SUB_MODES[1] {
+            // automatic captions get machine-translated into any language on demand
+            return !self.auto_subs.is_empty();
+        }
+        self.subs
+            .iter()
+            .any(|c| c == lang || c.starts_with(&format!("{lang}-")))
+    }
+}
+
+pub struct Job {
+    pub url: String,
+    pub format: &'static str,
+    pub dest: PathBuf,
+    pub sub_mode: &'static str,
+    pub sub_lang: &'static str,
+    /// 1-based playlist indexes to download, e.g. "1,3,4"; `None` for a single video.
+    pub items: Option<String>,
 }
 
 pub enum Progress {
-    Percent(f32, String),
-    Done(Result<String, String>),
+    /// percent, "speed · ETA", position of the current item among the selected ones
+    Percent(f32, String, Option<usize>),
+    Done {
+        files: Vec<String>,
+        error: Option<String>,
+    },
 }
 
 /// App-private folder where yt-dlp/ffmpeg get installed when not found on the system.
@@ -163,7 +216,7 @@ fn first_error(stderr: &str) -> String {
 
 pub fn fetch_info(bin: &Path, url: &str) -> Result<Info, String> {
     let out = cmd(bin)
-        .args(["-J", "--no-playlist", "--no-warnings", "--", url])
+        .args(["-J", "--flat-playlist", "--no-warnings", "--", url])
         .output()
         .map_err(|e| e.to_string())?;
     if !out.status.success() {
@@ -187,7 +240,30 @@ pub fn fetch_info(bin: &Path, url: &str) -> Result<Info, String> {
             .map(|d| fmt_duration(d as u64))
             .unwrap_or_default(),
         thumbnail,
+        subs: keys(&v["subtitles"]),
+        auto_subs: keys(&v["automatic_captions"]),
+        entries: (v["_type"] == "playlist").then(|| {
+            v["entries"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|e| Entry {
+                    title: e["title"].as_str().unwrap_or("(sem título)").to_string(),
+                    duration: e["duration"]
+                        .as_f64()
+                        .map(|d| fmt_duration(d as u64))
+                        .unwrap_or_default(),
+                    selected: true,
+                })
+                .collect()
+        }),
     })
+}
+
+fn keys(v: &serde_json::Value) -> Vec<String> {
+    v.as_object()
+        .map(|o| o.keys().cloned().collect())
+        .unwrap_or_default()
 }
 
 fn fmt_duration(d: u64) -> String {
@@ -227,21 +303,47 @@ fn format_args(format: &str, ffmpeg: bool) -> Vec<String> {
     args.into_iter().map(String::from).collect()
 }
 
+fn job_args(job: &Job, ffmpeg: bool) -> Vec<String> {
+    let mut args = format_args(job.format, ffmpeg);
+    let is_video = VIDEO_FORMATS.contains(&job.format);
+    if is_video && job.sub_mode != SUB_MODES[0] {
+        let flag = if job.sub_mode == SUB_MODES[1] {
+            "--write-subs"
+        } else {
+            "--write-auto-subs"
+        };
+        // "pt", "pt-BR" or an automatic translation such as "pt-en"; not "pt-PT-en" (one request per track)
+        let langs = format!("{}(-[A-Za-z0-9]+)?", job.sub_lang);
+        args.extend([flag.into(), "--sub-langs".into(), langs]);
+        if ffmpeg {
+            args.extend(["--convert-subs".into(), "srt".into()]);
+        }
+    }
+    // playlists go to a sub-folder named after the playlist
+    let name = "%(title).150B [%(id)s].%(ext)s";
+    match &job.items {
+        Some(items) => args.extend([
+            "--yes-playlist".into(),
+            "--playlist-items".into(),
+            items.clone(),
+            "-o".into(),
+            format!("%(playlist_title)s/{name}"),
+        ]),
+        None => args.extend(["--no-playlist".into(), "-o".into(), name.into()]),
+    }
+    // -i: an unavailable playlist video or a failed subtitle must not stop the download
+    args.push("-i".into());
+    args
+}
+
 /// Runs the download, streaming progress through `on_progress`.
-pub fn download(
-    bin: &Path,
-    url: &str,
-    format: &str,
-    dest: &Path,
-    mut on_progress: impl FnMut(Progress),
-) {
+pub fn download(bin: &Path, job: &Job, mut on_progress: impl FnMut(Progress)) {
     let mut c = cmd(bin);
-    c.args(format_args(format, has_ffmpeg()));
+    c.args(job_args(job, has_ffmpeg()));
     if let Some(dir) = private_ffmpeg() {
         c.arg("--ffmpeg-location").arg(dir);
     }
     c.args([
-        "--no-playlist",
         "--newline",
         "--progress",
         "--color",
@@ -251,17 +353,22 @@ pub fn download(
     ])
     .args([
         "--progress-template",
-        "download:PROG %(progress._percent_str)s %(progress._speed_str)s %(progress._eta_str)s",
+        "download:PROG|%(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s|%(info.playlist_autonumber)s",
     ])
     .arg("-P")
-    .arg(dest)
-    .args(["-o", "%(title).150B [%(id)s].%(ext)s", "--", url])
+    .arg(&job.dest)
+    .args(["--", &job.url])
     .stdout(Stdio::piped())
     .stderr(Stdio::piped());
 
     let mut child = match c.spawn() {
         Ok(c) => c,
-        Err(e) => return on_progress(Progress::Done(Err(e.to_string()))),
+        Err(e) => {
+            return on_progress(Progress::Done {
+                files: vec![],
+                error: Some(e.to_string()),
+            });
+        }
     };
     let mut stderr = child.stderr.take().unwrap();
     let err_thread = std::thread::spawn(move || {
@@ -269,32 +376,48 @@ pub fn download(
         let _ = stderr.read_to_string(&mut s);
         s
     });
-    let mut filepath = String::new();
+    let mut files = Vec::new();
     for line in BufReader::new(child.stdout.take().unwrap())
         .lines()
         .map_while(Result::ok)
     {
         match parse_progress(&line) {
-            Some((pct, detail)) => on_progress(Progress::Percent(pct, detail)),
-            None if !line.trim().is_empty() => filepath = line.trim().to_string(),
+            Some((pct, detail, item)) => on_progress(Progress::Percent(pct, detail, item)),
+            None if !line.trim().is_empty() => files.push(line.trim().to_string()),
             None => {}
         }
     }
     let ok = child.wait().is_ok_and(|s| s.success());
     let stderr = err_thread.join().unwrap_or_default();
-    on_progress(Progress::Done(if ok {
-        Ok(filepath)
-    } else {
-        Err(first_error(&stderr))
-    }));
+    let error = (!ok).then(|| first_error(&stderr));
+    on_progress(Progress::Done { files, error });
 }
 
-fn parse_progress(line: &str) -> Option<(f32, String)> {
-    let mut parts = line.strip_prefix("PROG")?.split_whitespace();
+fn parse_progress(line: &str) -> Option<(f32, String, Option<usize>)> {
+    let mut parts = line.strip_prefix("PROG|")?.split('|').map(str::trim);
     let pct = parts.next()?.trim_end_matches('%').parse::<f32>().ok()? / 100.0;
     let speed = parts.next().unwrap_or_default();
     let eta = parts.next().unwrap_or_default();
-    Some((pct, format!("{speed} · ETA {eta}")))
+    let item = parts.next().and_then(|n| n.parse().ok());
+    Some((pct, format!("{speed} · ETA {eta}"), item))
+}
+
+/// Remembered download folder (set through the folder picker).
+fn dest_file() -> PathBuf {
+    data_dir().join("download_dir.txt")
+}
+
+pub fn load_dest() -> PathBuf {
+    std::fs::read_to_string(dest_file())
+        .map(|s| PathBuf::from(s.trim()))
+        .ok()
+        .filter(|p| p.is_dir())
+        .unwrap_or_else(downloads_dir)
+}
+
+pub fn save_dest(dir: &Path) {
+    let _ = std::fs::create_dir_all(data_dir());
+    let _ = std::fs::write(dest_file(), dir.to_string_lossy().as_bytes());
 }
 
 /// Site names yt-dlp supports, deduplicated (sub-extractors like "youtube:tab" collapse to "youtube").
@@ -335,9 +458,12 @@ mod tests {
 
     #[test]
     fn parses_progress_lines() {
-        let (p, d) = parse_progress("PROG  45.3% 2.10MiB/s 00:12").unwrap();
+        let (p, d, item) = parse_progress("PROG|  45.3%|2.10MiB/s|00:12|NA").unwrap();
         assert!((p - 0.453).abs() < 1e-4);
         assert_eq!(d, "2.10MiB/s · ETA 00:12");
+        assert_eq!(item, None);
+        let (_, d, item) = parse_progress("PROG|10.0%|Unknown B/s|Unknown|3").unwrap();
+        assert_eq!((d.as_str(), item), ("Unknown B/s · ETA Unknown", Some(3)));
         assert!(parse_progress("C:\\file.mp4").is_none());
     }
 
@@ -348,5 +474,30 @@ mod tests {
             ["-x", "--audio-format", "mp3"]
         );
         assert_eq!(format_args("MP4", false), ["-f", "b[ext=mp4]/b"]);
+    }
+
+    #[test]
+    fn job_args_cover_subtitles_and_playlists() {
+        let mut job = Job {
+            url: String::new(),
+            format: "MP4",
+            dest: PathBuf::new(),
+            sub_mode: SUB_MODES[2],
+            sub_lang: "pt",
+            items: Some("1,3".into()),
+        };
+        let a = job_args(&job, true).join(" ");
+        assert!(
+            a.contains(r"--write-auto-subs --sub-langs pt(-[A-Za-z0-9]+)? --convert-subs srt"),
+            "{a}"
+        );
+        assert!(
+            a.contains("--playlist-items 1,3 -o %(playlist_title)s/"),
+            "{a}"
+        );
+        job.format = "MP3"; // audio: never subtitles
+        job.items = None;
+        let a = job_args(&job, true).join(" ");
+        assert!(!a.contains("subs") && a.contains("--no-playlist"), "{a}");
     }
 }

@@ -21,20 +21,23 @@
 - **Ícone da plataforma** ao lado do link: YouTube, Instagram, TikTok, X/Twitter, Facebook, Vimeo, Twitch, SoundCloud, Reddit, Dailymotion, Bilibili, Kick, Pinterest e Bluesky (os demais sites aparecem com um ícone genérico).
 - **Formatos de vídeo**: MP4, MKV e WEBM, na melhor qualidade disponível.
 - **Formatos de áudio**: MP3, M4A, OPUS e WAV.
-- **Barra de progresso** com velocidade e tempo restante, e o botão **Abrir pasta** quando o download termina.
+- **Legendas**: escolha *Nenhuma*, *Do vídeo* (enviadas pelo autor) ou *Automáticas* (geradas/traduzidas pela plataforma), e o idioma. O app avisa se o vídeo tem a legenda e salva um `.srt` ao lado do vídeo.
+- **Playlists**: cole o link de uma playlist e todos os vídeos aparecem listados, com uma caixa de seleção para marcar ou desmarcar cada um (ou todos de uma vez). Os vídeos vão para uma subpasta com o nome da playlist.
+- **Pasta de destino** escolhida por você e lembrada entre as sessões.
+- **Barra de progresso** com velocidade, tempo restante e "vídeo X de Y" nas playlists, e o botão **Abrir pasta** quando o download termina.
 - **Mais de 1000 sites suportados**: a lista completa fica no modal **Sobre**, com busca.
 - **Sem configuração**: o yt-dlp é baixado sozinho no primeiro uso e mantido atualizado. No Windows, o ffmpeg pode ser instalado com um clique.
 - Executável único para **Windows** e **AppImage** para **Linux**.
 
 ## Screenshots
 
-| Escolha do formato | Download concluído |
+| Playlist com seleção de vídeos | Escolha do formato |
 |:---:|:---:|
-| <img src="docs/formats.png" width="400" alt="Seleção de formato"> | <img src="docs/download.png" width="400" alt="Download concluído"> |
+| <img src="docs/playlist.png" width="400" alt="Playlist com checkboxes"> | <img src="docs/formats.png" width="400" alt="Seleção de formato"> |
 
-| Sobre e plataformas suportadas |
-|:---:|
-| <img src="docs/about.png" width="400" alt="Modal Sobre"> |
+| Download concluído | Sobre e plataformas suportadas |
+|:---:|:---:|
+| <img src="docs/download.png" width="400" alt="Download concluído"> | <img src="docs/about.png" width="400" alt="Modal Sobre"> |
 
 ## Download
 
@@ -56,9 +59,10 @@ chmod +x VideoDownloader-linux-x86_64.AppImage
 
 ## Como usar
 
-1. Copie o link de um vídeo e cole no campo **Link do vídeo** (Ctrl+V).
-2. Confira o preview e escolha o **formato**.
-3. Clique em **Baixar**. O arquivo é salvo na sua pasta **Downloads**.
+1. Copie o link de um vídeo ou de uma playlist e cole no campo **Link do vídeo** (Ctrl+V).
+2. Confira o preview e escolha o **formato** e, se quiser, as **legendas**.
+3. Em playlists, desmarque os vídeos que não quer baixar.
+4. Clique em **Baixar**. Os arquivos vão para a pasta **Downloads**, ou para a pasta escolhida em **Escolher pasta…**.
 
 Também dá para abrir o app já com um link: `video-downloader "https://youtu.be/..."`.
 
@@ -111,7 +115,7 @@ assets/           # ícone do app e ícones das plataformas (SVG)
 Ajuste `version` no `Cargo.toml` e crie uma tag. O GitHub Actions compila e publica o release:
 
 ```bash
-git tag v1.0.1 && git push origin v1.0.1
+git tag v1.1.1 && git push origin v1.1.1
 ```
 
 ## Créditos

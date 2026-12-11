@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, channel};
 
 use eframe::egui::{self, Color32, CornerRadius, FontId, RichText, TextStyle, vec2};
-use ytdlp::{AUDIO_FORMATS, Info, Progress, VIDEO_FORMATS};
+use ytdlp::{AUDIO_FORMATS, Info, Job, Progress, SUB_LANGS, SUB_MODES, VIDEO_FORMATS};
 
 const ACCENT: Color32 = Color32::from_rgb(124, 92, 255);
 const CARD: Color32 = Color32::from_rgb(24, 24, 36);
@@ -20,6 +20,13 @@ enum Msg {
     Progress(Progress),
     Extractors(Vec<String>),
     Ffmpeg(Result<(), String>),
+    Folder(Option<PathBuf>),
+}
+
+/// Files saved by the last download and the error that stopped it, if any.
+struct Outcome {
+    files: Vec<String>,
+    error: Option<String>,
 }
 
 struct App {
@@ -34,10 +41,14 @@ struct App {
     info_url: String,
     info: Option<Result<Info, String>>,
     format: &'static str,
+    sub_mode: &'static str,
+    sub_lang: &'static str,
     downloading: bool,
     progress: f32,
     progress_text: String,
-    result: Option<Result<String, String>>,
+    /// (current item, number of selected items) while a playlist downloads
+    item: Option<(usize, usize)>,
+    result: Option<Outcome>,
     dest: PathBuf,
     about: bool,
     extractors: Option<Vec<String>>,
@@ -61,11 +72,14 @@ impl App {
             info_url: String::new(),
             info: None,
             format: "MP4",
+            sub_mode: SUB_MODES[0],
+            sub_lang: SUB_LANGS[0].0,
             downloading: false,
             progress: 0.0,
             progress_text: String::new(),
+            item: None,
             result: None,
-            dest: ytdlp::downloads_dir(),
+            dest: ytdlp::load_dest(),
             about: false,
             extractors: None,
             filter: String::new(),
@@ -102,12 +116,21 @@ impl App {
                 }
                 Msg::Info(url, res) if url == self.info_url => self.info = Some(res),
                 Msg::Info(..) => {} // stale answer for a link that was since edited
-                Msg::Progress(Progress::Percent(p, text)) => {
-                    (self.progress, self.progress_text) = (p, text)
+                Msg::Progress(Progress::Percent(p, text, item)) => {
+                    (self.progress, self.progress_text) = (p, text);
+                    if let (Some(i), Some((cur, _))) = (item, &mut self.item) {
+                        *cur = i;
+                    }
                 }
-                Msg::Progress(Progress::Done(res)) => {
-                    (self.downloading, self.result) = (false, Some(res))
+                Msg::Progress(Progress::Done { files, error }) => {
+                    self.downloading = false;
+                    self.result = Some(Outcome { files, error });
                 }
+                Msg::Folder(Some(dir)) => {
+                    ytdlp::save_dest(&dir);
+                    self.dest = dir;
+                }
+                Msg::Folder(None) => {} // dialog cancelled
                 Msg::Extractors(list) => self.extractors = Some(list),
                 Msg::Ffmpeg(res) => {
                     self.ffmpeg_busy = false;
@@ -137,9 +160,40 @@ impl App {
         });
     }
 
+    /// Info of the link currently in the field, once loaded.
+    fn current_info(&self) -> Option<&Info> {
+        (self.info_url == self.url.trim()).then_some(self.info.as_ref()?.as_ref().ok()?)
+    }
+
+    /// Ready to download: info loaded and, for playlists, at least one video ticked.
+    fn can_download(&self) -> bool {
+        let selected = |i: &Info| {
+            i.entries
+                .as_ref()
+                .is_none_or(|e| e.iter().any(|e| e.selected))
+        };
+        !self.downloading && self.bin().is_some() && self.current_info().is_some_and(selected)
+    }
+
     fn start_download(&mut self, ctx: &egui::Context) {
         let Some(bin) = self.bin() else { return };
-        let (url, format, dest) = (self.url.trim().to_string(), self.format, self.dest.clone());
+        let entries = self.current_info().and_then(|i| i.entries.as_ref());
+        let picked: Option<Vec<String>> = entries.map(|e| {
+            (1..)
+                .zip(e)
+                .filter(|(_, e)| e.selected)
+                .map(|(i, _)| i.to_string())
+                .collect()
+        });
+        self.item = picked.as_ref().map(|p| (1, p.len()));
+        let job = Job {
+            url: self.url.trim().to_string(),
+            format: self.format,
+            dest: self.dest.clone(),
+            sub_mode: self.sub_mode,
+            sub_lang: self.sub_lang,
+            items: picked.map(|p| p.join(",")),
+        };
         (
             self.downloading,
             self.progress,
@@ -148,7 +202,7 @@ impl App {
         ) = (true, 0.0, "Iniciando…".into(), None);
         let (tx, ctx) = (self.tx.clone(), ctx.clone());
         std::thread::spawn(move || {
-            ytdlp::download(&bin, &url, format, &dest, |p| {
+            ytdlp::download(&bin, &job, |p| {
                 let _ = tx.send(Msg::Progress(p));
                 ctx.request_repaint();
             })
@@ -233,9 +287,23 @@ impl App {
                             ui.selectable_value(&mut self.format, f, f);
                         }
                     });
+                ui.add_space(12.0);
+                ui.label(RichText::new("Legendas").color(MUTED));
+                // subtitles only make sense next to a video file
+                let is_video = VIDEO_FORMATS.contains(&self.format);
+                ui.add_enabled_ui(is_video, |ui| self.subtitle_picker(ui));
+            });
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Pasta").color(MUTED));
+                if ui.button("Escolher pasta…").clicked() {
+                    let start = self.dest.clone();
+                    self.spawn(ui.ctx(), move || {
+                        Msg::Folder(rfd::FileDialog::new().set_directory(start).pick_folder())
+                    });
+                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let ready =
-                        self.bin().is_some() && !self.downloading && !self.url.trim().is_empty();
+                    let ready = self.can_download();
                     let icon = egui::Image::new(egui::include_image!("../assets/ui/download.svg"))
                         .fit_to_exact_size(vec2(18.0, 18.0));
                     let btn = egui::Button::image_and_text(
@@ -250,9 +318,52 @@ impl App {
                     if ui.add_enabled(ready, btn).clicked() {
                         self.start_download(ui.ctx());
                     }
+                    ui.add(
+                        egui::Label::new(RichText::new(self.dest.display().to_string()).size(13.0))
+                            .truncate(),
+                    )
+                    .on_hover_text(self.dest.display().to_string());
                 });
             });
         });
+    }
+
+    fn subtitle_picker(&mut self, ui: &mut egui::Ui) {
+        egui::ComboBox::from_id_salt("sub_mode")
+            .selected_text(self.sub_mode)
+            .width(120.0)
+            .show_ui(ui, |ui| {
+                for m in SUB_MODES {
+                    ui.selectable_value(&mut self.sub_mode, m, m);
+                }
+            });
+        if self.sub_mode == SUB_MODES[0] {
+            return;
+        }
+        let name = SUB_LANGS
+            .iter()
+            .find(|l| l.0 == self.sub_lang)
+            .map_or("", |l| l.1);
+        egui::ComboBox::from_id_salt("sub_lang")
+            .selected_text(name)
+            .width(110.0)
+            .height(400.0)
+            .show_ui(ui, |ui| {
+                for (code, name) in SUB_LANGS {
+                    ui.selectable_value(&mut self.sub_lang, code, name);
+                }
+            });
+        // for a single video we know which languages exist
+        if let Some(info) = self.current_info().filter(|i| i.entries.is_none()) {
+            if info.has_sub(self.sub_mode, self.sub_lang) {
+                ui.colored_label(Color32::from_rgb(110, 220, 140), "Disponível");
+            } else {
+                ui.colored_label(Color32::from_rgb(250, 200, 90), "Indisponível")
+                    .on_hover_text(
+                        "Este vídeo não tem legenda nesse idioma; o vídeo será baixado sem ela.",
+                    );
+            }
+        }
     }
 
     fn status_card(&mut self, ui: &mut egui::Ui) {
@@ -310,11 +421,14 @@ impl App {
         if self.downloading || self.result.is_some() {
             card(ui, |ui| match &self.result {
                 None => {
-                    let text = if self.progress >= 1.0 {
+                    let mut text = if self.progress >= 1.0 {
                         "Processando…".to_string()
                     } else {
                         format!("{:.0}%  ·  {}", self.progress * 100.0, self.progress_text)
                     };
+                    if let Some((cur, total)) = self.item {
+                        text = format!("Vídeo {cur} de {total}  ·  {text}");
+                    }
                     ui.add(
                         egui::ProgressBar::new(self.progress)
                             .text(text)
@@ -322,18 +436,29 @@ impl App {
                             .desired_height(24.0),
                     );
                 }
-                Some(Ok(path)) => {
-                    let path = path.clone();
-                    ui.horizontal(|ui| {
-                        ui.colored_label(Color32::from_rgb(110, 220, 140), "Download concluído");
-                        if ui.button("Abrir pasta").clicked() {
-                            ytdlp::reveal(&path);
-                        }
-                    });
-                    ui.label(RichText::new(path).size(12.0).color(MUTED));
-                }
-                Some(Err(e)) => {
-                    ui.colored_label(Color32::LIGHT_RED, format!("Erro: {e}"));
+                Some(Outcome { files, error }) => {
+                    if let Some(last) = files.last() {
+                        let last = last.clone();
+                        ui.horizontal(|ui| {
+                            let msg = match files.len() {
+                                1 => "Download concluído".to_string(),
+                                n => format!("{n} arquivos baixados"),
+                            };
+                            ui.colored_label(Color32::from_rgb(110, 220, 140), msg);
+                            if ui.button("Abrir pasta").clicked() {
+                                ytdlp::reveal(&last);
+                            }
+                        });
+                        ui.label(RichText::new(&last).size(12.0).color(MUTED));
+                    }
+                    if let Some(e) = error {
+                        let prefix = if files.is_empty() {
+                            "Erro"
+                        } else {
+                            "Alguns vídeos falharam"
+                        };
+                        ui.colored_label(Color32::LIGHT_RED, format!("{prefix}: {e}"));
+                    }
                 }
             });
         }
@@ -343,39 +468,23 @@ impl App {
         if self.info_url.is_empty() || self.info_url != self.url.trim() {
             return;
         }
-        card(ui, |ui| match &self.info {
+        let platform = platform::detect(&self.info_url).name;
+        card(ui, |ui| match &mut self.info {
             None => {
                 ui.horizontal(|ui| {
                     ui.spinner();
-                    ui.label("Buscando informações do vídeo…");
+                    ui.label("Buscando informações do link…");
                 });
             }
             Some(Err(e)) => {
-                ui.colored_label(Color32::LIGHT_RED, e);
+                ui.colored_label(Color32::LIGHT_RED, e.as_str());
             }
             Some(Ok(info)) => {
-                if let Some(thumb) = &info.thumbnail {
-                    ui.vertical_centered(|ui| {
-                        ui.add(
-                            egui::Image::from_uri(thumb)
-                                .corner_radius(10)
-                                .max_height(260.0)
-                                .max_width(ui.available_width())
-                                .maintain_aspect_ratio(true),
-                        );
-                    });
+                summary(ui, info, platform);
+                if let Some(entries) = &mut info.entries {
                     ui.add_space(4.0);
+                    playlist(ui, entries);
                 }
-                ui.label(RichText::new(&info.title).size(17.0).strong());
-                let meta: Vec<&str> = [
-                    platform::detect(&self.info_url).name,
-                    &info.uploader,
-                    &info.duration,
-                ]
-                .into_iter()
-                .filter(|s| !s.is_empty())
-                .collect();
-                ui.label(RichText::new(meta.join("  ·  ")).color(MUTED));
             }
         });
     }
@@ -467,18 +576,97 @@ impl eframe::App for App {
                     self.input_card(ui);
                     self.status_card(ui);
                     self.preview_card(ui);
-                    ui.add_space(4.0);
-                    ui.label(
-                        RichText::new(format!("Salvando em: {}", self.dest.display()))
-                            .size(12.0)
-                            .color(MUTED),
-                    );
                 });
         });
         if self.about {
             self.about_modal(ui);
         }
     }
+}
+
+/// Small thumbnail on the left, title and details on the right.
+fn summary(ui: &mut egui::Ui, info: &Info, platform: &str) {
+    ui.horizontal_top(|ui| {
+        if let Some(thumb) = &info.thumbnail {
+            ui.add(
+                egui::Image::from_uri(thumb)
+                    .corner_radius(8)
+                    .fit_to_exact_size(vec2(192.0, 108.0)),
+            );
+        }
+        ui.vertical(|ui| {
+            ui.add(egui::Label::new(RichText::new(&info.title).size(17.0).strong()).wrap());
+            let count = info
+                .entries
+                .as_ref()
+                .map(|e| format!("Playlist · {} vídeos", e.len()));
+            let meta: Vec<&str> = [platform, &info.uploader, &info.duration]
+                .into_iter()
+                .chain(count.as_deref())
+                .filter(|s| !s.is_empty())
+                .collect();
+            ui.label(RichText::new(meta.join("  ·  ")).color(MUTED));
+            if info.entries.is_none() {
+                let subs = if info.subs.is_empty() {
+                    "nenhuma".into()
+                } else {
+                    info.subs.join(", ")
+                };
+                let auto = match info.auto_subs.len() {
+                    0 => String::new(),
+                    _ => "  ·  automáticas disponíveis".into(),
+                };
+                ui.label(
+                    RichText::new(format!("Legendas: {subs}{auto}"))
+                        .size(13.0)
+                        .color(MUTED),
+                );
+            }
+        });
+    });
+}
+
+/// Playlist videos with a checkbox each.
+fn playlist(ui: &mut egui::Ui, entries: &mut [ytdlp::Entry]) {
+    let selected = entries.iter().filter(|e| e.selected).count();
+    ui.horizontal(|ui| {
+        if ui.button("Marcar todos").clicked() {
+            entries.iter_mut().for_each(|e| e.selected = true);
+        }
+        if ui.button("Desmarcar todos").clicked() {
+            entries.iter_mut().for_each(|e| e.selected = false);
+        }
+        ui.label(
+            RichText::new(format!("{selected} de {} selecionados", entries.len())).color(MUTED),
+        );
+    });
+    let row_h = ui.spacing().interact_size.y;
+    egui::ScrollArea::vertical()
+        .max_height(320.0)
+        .auto_shrink([false, true])
+        .show_rows(ui, row_h, entries.len(), |ui, range| {
+            for i in range {
+                let e = &mut entries[i];
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut e.selected, "");
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.add_space(8.0);
+                        ui.label(RichText::new(&e.duration).color(MUTED));
+                        let title = egui::Label::new(format!("{}. {}", i + 1, e.title))
+                            .truncate()
+                            .sense(egui::Sense::click());
+                        let title = ui
+                            .with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                ui.add(title)
+                            })
+                            .inner;
+                        if title.clicked() {
+                            e.selected = !e.selected;
+                        }
+                    });
+                });
+            }
+        });
 }
 
 fn card<R>(ui: &mut egui::Ui, content: impl FnOnce(&mut egui::Ui) -> R) {
@@ -527,7 +715,7 @@ fn main() -> eframe::Result {
     let viewport = egui::ViewportBuilder::default()
         .with_title("Video Downloader")
         .with_app_id("video-downloader")
-        .with_inner_size([720.0, 680.0])
+        .with_inner_size([760.0, 720.0])
         .with_min_inner_size([520.0, 480.0])
         .with_icon(
             eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")).unwrap(),
@@ -583,12 +771,13 @@ mod screenshots {
             .join("target")
             .join("Downloads");
         let mut h = Harness::builder()
-            .with_size([720.0, 660.0])
+            .with_size([760.0, 720.0])
             .wgpu()
             .build_eframe(|cc| {
                 let mut app = App::new(cc);
                 app.url = "https://www.youtube.com/watch?v=aqz-KE-bpKQ".into();
                 app.dest = dest.clone();
+                app.sub_mode = SUB_MODES[2];
                 app
             });
         wait(&mut h, |a| {
@@ -597,7 +786,55 @@ mod screenshots {
         settle(&mut h); // thumbnail texture
         save(&mut h, "main");
 
-        h.get_by_role(egui::accesskit::Role::ComboBox).click();
+        // playlist: list every video, untick all but the shortest (#84, ~1 min) and download it
+        h.state_mut().url =
+            "https://www.youtube.com/playlist?list=PLa1F2ddGya_8u-HEvmfCVuS_OImW8HaLd".into();
+        wait(&mut h, |a| {
+            a.current_info().is_some_and(|i| i.entries.is_some())
+        });
+        h.get_by_label("Desmarcar todos").click();
+        settle(&mut h);
+        fn entries(a: &mut App) -> &mut Vec<ytdlp::Entry> {
+            a.info
+                .as_mut()
+                .unwrap()
+                .as_mut()
+                .unwrap()
+                .entries
+                .as_mut()
+                .unwrap()
+        }
+        for i in [0, 2, 3] {
+            entries(h.state_mut())[i].selected = true;
+        }
+        settle(&mut h);
+        save(&mut h, "playlist");
+        for e in entries(h.state_mut()).iter_mut() {
+            e.selected = false;
+        }
+        entries(h.state_mut()).last_mut().unwrap().selected = true;
+        h.state_mut().format = "MP3";
+        settle(&mut h);
+        h.get_by_label("Baixar").click();
+        wait(&mut h, |a| a.result.is_some());
+        let out = h.state().result.as_ref().unwrap();
+        assert!(out.error.is_none(), "{:?}", out.error);
+        assert_eq!(out.files.len(), 1);
+        assert!(
+            out.files[0].contains("Blender Conference 2025"),
+            "{}",
+            out.files[0]
+        );
+        h.state_mut().format = "MP4";
+        h.state_mut().url = "https://www.youtube.com/watch?v=aqz-KE-bpKQ".into();
+        h.state_mut().result = None;
+        wait(&mut h, |a| a.current_info().is_some());
+        settle(&mut h);
+
+        h.get_all_by_role(egui::accesskit::Role::ComboBox)
+            .next()
+            .unwrap()
+            .click();
         settle(&mut h);
         save(&mut h, "formats");
         h.key_press(egui::Key::Escape);
@@ -611,18 +848,29 @@ mod screenshots {
 
         h.state_mut().url = "https://www.youtube.com/watch?v=jNQXAC9IVRw".into();
         h.state_mut().format = "MP3";
-        wait(&mut h, |a| {
-            a.info_url == a.url && matches!(a.info, Some(Ok(_)))
-        });
+        wait(&mut h, |a| a.current_info().is_some());
         settle(&mut h);
         h.get_by_label("Baixar").click();
         wait(&mut h, |a| a.result.is_some());
         settle(&mut h);
         save(&mut h, "download");
-        let path = h.state().result.clone().unwrap().unwrap();
+        let out = h.state().result.as_ref().unwrap();
+        let path = &out.files[0];
         assert!(
-            path.ends_with(".mp3") && std::path::Path::new(&path).exists(),
+            path.ends_with(".mp3") && std::path::Path::new(path).exists(),
             "{path}"
         );
+
+        // video + automatic Portuguese subtitles (.srt next to it; YouTube may rate-limit
+        // subtitle requests with HTTP 429, which yt-dlp -i turns into a warning)
+        h.state_mut().format = "MP4";
+        h.state_mut().sub_lang = "pt";
+        h.state_mut().result = None;
+        h.get_by_label("Baixar").click();
+        wait(&mut h, |a| a.result.is_some());
+        let out = h.state().result.as_ref().unwrap();
+        assert!(out.error.is_none(), "{:?}", out.error);
+        let video = std::path::Path::new(&out.files[0]);
+        assert_eq!(video.extension().unwrap(), "mp4", "{video:?}");
     }
 }
