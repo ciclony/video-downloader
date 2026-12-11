@@ -4,6 +4,8 @@ use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use crate::cookies::TempJar;
+
 const YTDLP_URL: &str = if cfg!(windows) {
     "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe"
 } else {
@@ -34,7 +36,16 @@ pub const SUB_LANGS: [(&str, &str); 12] = [
 pub struct Entry {
     pub title: String,
     pub duration: String,
+    pub url: String,
+    /// Channel tab the video came from ("Videos", "Shorts"…), empty for plain playlists.
+    pub section: String,
     pub selected: bool,
+}
+
+pub struct AudioTrack {
+    pub code: String,
+    pub label: String,
+    pub original: bool,
 }
 
 pub struct Info {
@@ -45,7 +56,9 @@ pub struct Info {
     /// Language codes of the uploader's own subtitles and of the automatic captions.
     pub subs: Vec<String>,
     pub auto_subs: Vec<String>,
-    /// `Some` when the link is a playlist, in playlist order.
+    /// Audio languages offered (YouTube dubs, including automatic ones); empty if unknown.
+    pub audio_tracks: Vec<AudioTrack>,
+    /// `Some` when the link is a playlist or a channel, in listing order.
     pub entries: Option<Vec<Entry>>,
 }
 
@@ -64,19 +77,27 @@ impl Info {
 pub struct Job {
     pub url: String,
     pub format: &'static str,
+    /// Audio language code to prefer ("" = original track).
+    pub audio: String,
     pub dest: PathBuf,
     pub sub_mode: &'static str,
     pub sub_lang: &'static str,
-    /// 1-based playlist indexes to download, e.g. "1,3,4"; `None` for a single video.
-    pub items: Option<String>,
+    /// Playlist/channel title and the URLs of the ticked videos; `None` for a single video.
+    pub list: Option<(String, Vec<String>)>,
+    /// Saved login/verification cookies (Netscape format), if any.
+    pub cookies: Option<String>,
 }
 
 pub enum Progress {
-    /// percent, "speed · ETA", position of the current item among the selected ones
-    Percent(f32, String, Option<usize>),
+    /// percent, "speed · ETA"
+    Percent(f32, String),
+    /// a new video of the list started
+    Next,
     Done {
         files: Vec<String>,
         error: Option<String>,
+        /// videos whose subtitles the site refused (e.g. YouTube HTTP 429)
+        sub_failures: usize,
     },
 }
 
@@ -214,8 +235,19 @@ fn first_error(stderr: &str) -> String {
         .to_string()
 }
 
-pub fn fetch_info(bin: &Path, url: &str) -> Result<Info, String> {
-    let out = cmd(bin)
+/// Adds `--cookies` when there is a saved session; the returned temp file must outlive the run.
+fn with_cookies(c: &mut Command, jar: Option<&str>) -> Result<Option<TempJar>, String> {
+    let Some(jar) = jar else { return Ok(None) };
+    let tmp =
+        TempJar::new(jar).map_err(|e| format!("Não foi possível usar a sessão salva: {e}"))?;
+    c.arg("--cookies").arg(tmp.path());
+    Ok(Some(tmp))
+}
+
+pub fn fetch_info(bin: &Path, url: &str, jar: Option<&str>) -> Result<Info, String> {
+    let mut c = cmd(bin);
+    let _tmp = with_cookies(&mut c, jar)?;
+    let out = c
         .args(["-J", "--flat-playlist", "--no-warnings", "--", url])
         .output()
         .map_err(|e| e.to_string())?;
@@ -242,22 +274,110 @@ pub fn fetch_info(bin: &Path, url: &str) -> Result<Info, String> {
         thumbnail,
         subs: keys(&v["subtitles"]),
         auto_subs: keys(&v["automatic_captions"]),
+        audio_tracks: audio_tracks(&v["formats"]),
         entries: (v["_type"] == "playlist").then(|| {
-            v["entries"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .map(|e| Entry {
-                    title: e["title"].as_str().unwrap_or("(sem título)").to_string(),
-                    duration: e["duration"]
-                        .as_f64()
-                        .map(|d| fmt_duration(d as u64))
-                        .unwrap_or_default(),
-                    selected: true,
-                })
-                .collect()
+            let mut out = Vec::new();
+            collect_entries(&v["entries"], &s("title"), "", &mut out);
+            out
         }),
     })
+}
+
+/// Flattens a playlist. Channels come back as nested playlists (one per tab: Videos, Shorts…).
+fn collect_entries(list: &serde_json::Value, parent: &str, section: &str, out: &mut Vec<Entry>) {
+    for e in list.as_array().into_iter().flatten() {
+        let title = e["title"].as_str().unwrap_or_default();
+        if e["entries"].is_array() {
+            let tab = title.strip_prefix(&format!("{parent} - ")).unwrap_or(title);
+            collect_entries(&e["entries"], parent, tab, out);
+            continue;
+        }
+        out.push(Entry {
+            title: if title.is_empty() {
+                "(sem título)".into()
+            } else {
+                title.into()
+            },
+            duration: e["duration"]
+                .as_f64()
+                .map(|d| fmt_duration(d as u64))
+                .unwrap_or_default(),
+            url: e["url"]
+                .as_str()
+                .or(e["webpage_url"].as_str())
+                .unwrap_or_default()
+                .into(),
+            section: section.into(),
+            selected: true,
+        });
+    }
+}
+
+/// One entry per audio language, original first.
+fn audio_tracks(formats: &serde_json::Value) -> Vec<AudioTrack> {
+    let mut tracks: Vec<AudioTrack> = Vec::new();
+    for f in formats.as_array().into_iter().flatten() {
+        let audio_only = f["vcodec"] == "none" && f["acodec"] != "none";
+        let Some(code) = f["language"].as_str().filter(|_| audio_only) else {
+            continue;
+        };
+        // notes look like "Portuguese, low" (English name) or "हिन्दी - dubbed" (native script,
+        // which the UI font may lack), so the English one wins
+        let note = f["format_note"].as_str().unwrap_or(code);
+        let label = note.split([',', '-']).next().unwrap_or(code).trim();
+        let original = f["language_preference"].as_i64() == Some(10);
+        match tracks.iter_mut().find(|t| t.code == code) {
+            Some(t) => {
+                t.original |= original;
+                if note.contains(',') && !label.is_empty() {
+                    t.label = label.into();
+                }
+            }
+            None => tracks.push(AudioTrack {
+                code: code.into(),
+                label: if label.is_empty() {
+                    code.into()
+                } else {
+                    label.into()
+                },
+                original,
+            }),
+        }
+    }
+    for t in &mut tracks {
+        if let Some((c, name)) = SUB_LANGS
+            .iter()
+            .find(|(c, _)| t.code == *c || t.code.starts_with(&format!("{c}-")))
+        {
+            t.label = if t.code == *c {
+                name.to_string()
+            } else {
+                format!("{name} ({})", t.code)
+            };
+        }
+    }
+    tracks.sort_by_key(|t| (!t.original, t.label.to_lowercase()));
+    tracks
+}
+
+/// Folder name for a playlist: no characters Windows/Linux reject, `%` escaped for yt-dlp.
+fn folder_name(title: &str) -> String {
+    let clean: String = title
+        .chars()
+        .map(|c| {
+            if "<>:\"/\\|?*".contains(c) || c.is_control() {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let clean = clean.trim().trim_end_matches('.');
+    if clean.is_empty() {
+        "Playlist".into()
+    } else {
+        clean.replace('%', "%%")
+    }
 }
 
 fn keys(v: &serde_json::Value) -> Vec<String> {
@@ -274,37 +394,49 @@ fn fmt_duration(d: u64) -> String {
     }
 }
 
-fn format_args(format: &str, ffmpeg: bool) -> Vec<String> {
-    let lower = format.to_lowercase();
-    let args: Vec<&str> = match format {
-        "MP4" if !ffmpeg => vec!["-f", "b[ext=mp4]/b"], // no ffmpeg: single-file formats only
-        "MP4" => vec![
-            "-f",
-            "bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/bv*+ba/b",
-            "--merge-output-format",
-            "mp4",
-        ],
-        "WEBM" => vec![
-            "-f",
-            "bv*[ext=webm]+ba[ext=webm]/b[ext=webm]",
-            "--merge-output-format",
-            "webm",
-        ],
-        "MKV" => vec![
-            "-f",
-            "bv*+ba/b",
-            "--merge-output-format",
-            "mkv",
-            "--remux-video",
-            "mkv",
-        ],
-        _ => vec!["-x", "--audio-format", &lower, "--audio-quality", "0"],
+/// `audio` = language code to prefer ("" = original); the selectors fall back to the
+/// original track when a video has no such dub.
+fn format_args(format: &str, audio: &str, ffmpeg: bool) -> Vec<String> {
+    let l = if audio.is_empty() {
+        String::new()
+    } else {
+        format!("[language^={audio}]")
     };
-    args.into_iter().map(String::from).collect()
+    let dub = |chain: &str| {
+        if l.is_empty() {
+            String::new()
+        } else {
+            chain.replace("{L}", &l)
+        }
+    };
+    let lower = format.to_lowercase();
+    let (selector, extra): (String, Vec<&str>) = match format {
+        "MP4" if !ffmpeg => ("b[ext=mp4]/b".into(), vec![]), // no ffmpeg: single-file formats only
+        "MP4" => (
+            dub("bv*[ext=mp4]+ba[ext=m4a]{L}/bv*+ba{L}/")
+                + "bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/bv*+ba/b",
+            vec!["--merge-output-format", "mp4"],
+        ),
+        "WEBM" => (
+            dub("bv*[ext=webm]+ba[ext=webm]{L}/") + "bv*[ext=webm]+ba[ext=webm]/b[ext=webm]",
+            vec!["--merge-output-format", "webm"],
+        ),
+        "MKV" => (
+            dub("bv*+ba{L}/") + "bv*+ba/b",
+            vec!["--merge-output-format", "mkv", "--remux-video", "mkv"],
+        ),
+        _ => (
+            dub("ba{L}/") + "ba/b",
+            vec!["-x", "--audio-format", &lower, "--audio-quality", "0"],
+        ),
+    };
+    let mut args = vec!["-f".to_string(), selector];
+    args.extend(extra.into_iter().map(String::from));
+    args
 }
 
 fn job_args(job: &Job, ffmpeg: bool) -> Vec<String> {
-    let mut args = format_args(job.format, ffmpeg);
+    let mut args = format_args(job.format, &job.audio, ffmpeg);
     let is_video = VIDEO_FORMATS.contains(&job.format);
     if is_video && job.sub_mode != SUB_MODES[0] {
         let flag = if job.sub_mode == SUB_MODES[1] {
@@ -316,19 +448,30 @@ fn job_args(job: &Job, ffmpeg: bool) -> Vec<String> {
         let langs = format!("{}(-[A-Za-z0-9]+)?", job.sub_lang);
         args.extend([flag.into(), "--sub-langs".into(), langs]);
         if ffmpeg {
-            args.extend(["--convert-subs".into(), "srt".into()]);
+            // embed as a track the player can toggle; webm only takes WebVTT.
+            // no-keep-subs: drop the loose subtitle file once it is inside the video
+            let sub = if job.format == "WEBM" { "vtt" } else { "srt" };
+            args.extend(
+                [
+                    "--convert-subs",
+                    sub,
+                    "--embed-subs",
+                    "--compat-options",
+                    "no-keep-subs",
+                ]
+                .map(String::from),
+            );
+        }
+        if job.list.is_some() {
+            // yt-dlp downloads one video at a time; also pause before each subtitle request,
+            // YouTube answers HTTP 429 to bursts of them
+            args.extend(["--sleep-subtitles", "5"].map(String::from));
         }
     }
-    // playlists go to a sub-folder named after the playlist
     let name = "%(title).150B [%(id)s].%(ext)s";
-    match &job.items {
-        Some(items) => args.extend([
-            "--yes-playlist".into(),
-            "--playlist-items".into(),
-            items.clone(),
-            "-o".into(),
-            format!("%(playlist_title)s/{name}"),
-        ]),
+    match &job.list {
+        // playlists/channels go to a sub-folder named after them
+        Some((title, _)) => args.extend(["-o".into(), format!("{}/{name}", folder_name(title))]),
         None => args.extend(["--no-playlist".into(), "-o".into(), name.into()]),
     }
     // -i: an unavailable playlist video or a failed subtitle must not stop the download
@@ -340,6 +483,36 @@ fn job_args(job: &Job, ffmpeg: bool) -> Vec<String> {
 pub fn download(bin: &Path, job: &Job, mut on_progress: impl FnMut(Progress)) {
     let mut c = cmd(bin);
     c.args(job_args(job, has_ffmpeg()));
+    let _tmp = match with_cookies(&mut c, job.cookies.as_deref()) {
+        Ok(tmp) => tmp,
+        Err(error) => {
+            return on_progress(Progress::Done {
+                files: vec![],
+                error: Some(error),
+                sub_failures: 0,
+            });
+        }
+    };
+    match &job.list {
+        // a batch file: thousands of URLs would overflow the Windows command line
+        Some((_, urls)) => {
+            let batch = data_dir().join("batch.txt");
+            if let Err(e) = std::fs::create_dir_all(data_dir())
+                .and_then(|_| std::fs::write(&batch, urls.join("\n")))
+            {
+                let error = Some(format!("Não foi possível criar a lista de vídeos: {e}"));
+                return on_progress(Progress::Done {
+                    files: vec![],
+                    error,
+                    sub_failures: 0,
+                });
+            }
+            c.arg("-a").arg(batch);
+        }
+        None => {
+            c.args(["--", &job.url]);
+        }
+    }
     if let Some(dir) = private_ffmpeg() {
         c.arg("--ffmpeg-location").arg(dir);
     }
@@ -349,15 +522,16 @@ pub fn download(bin: &Path, job: &Job, mut on_progress: impl FnMut(Progress)) {
         "--color",
         "never",
         "--print",
+        "before_dl:NEXT",
+        "--print",
         "after_move:filepath",
     ])
     .args([
         "--progress-template",
-        "download:PROG|%(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s|%(info.playlist_autonumber)s",
+        "download:PROG|%(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s",
     ])
     .arg("-P")
     .arg(&job.dest)
-    .args(["--", &job.url])
     .stdout(Stdio::piped())
     .stderr(Stdio::piped());
 
@@ -367,6 +541,7 @@ pub fn download(bin: &Path, job: &Job, mut on_progress: impl FnMut(Progress)) {
             return on_progress(Progress::Done {
                 files: vec![],
                 error: Some(e.to_string()),
+                sub_failures: 0,
             });
         }
     };
@@ -382,7 +557,8 @@ pub fn download(bin: &Path, job: &Job, mut on_progress: impl FnMut(Progress)) {
         .map_while(Result::ok)
     {
         match parse_progress(&line) {
-            Some((pct, detail, item)) => on_progress(Progress::Percent(pct, detail, item)),
+            Some((pct, detail)) => on_progress(Progress::Percent(pct, detail)),
+            None if line.trim() == "NEXT" => on_progress(Progress::Next),
             None if !line.trim().is_empty() => files.push(line.trim().to_string()),
             None => {}
         }
@@ -390,16 +566,20 @@ pub fn download(bin: &Path, job: &Job, mut on_progress: impl FnMut(Progress)) {
     let ok = child.wait().is_ok_and(|s| s.success());
     let stderr = err_thread.join().unwrap_or_default();
     let error = (!ok).then(|| first_error(&stderr));
-    on_progress(Progress::Done { files, error });
+    let sub_failures = stderr.matches("Unable to download video subtitles").count();
+    on_progress(Progress::Done {
+        files,
+        error,
+        sub_failures,
+    });
 }
 
-fn parse_progress(line: &str) -> Option<(f32, String, Option<usize>)> {
+fn parse_progress(line: &str) -> Option<(f32, String)> {
     let mut parts = line.strip_prefix("PROG|")?.split('|').map(str::trim);
     let pct = parts.next()?.trim_end_matches('%').parse::<f32>().ok()? / 100.0;
     let speed = parts.next().unwrap_or_default();
     let eta = parts.next().unwrap_or_default();
-    let item = parts.next().and_then(|n| n.parse().ok());
-    Some((pct, format!("{speed} · ETA {eta}"), item))
+    Some((pct, format!("{speed} · ETA {eta}")))
 }
 
 /// Remembered download folder (set through the folder picker).
@@ -458,46 +638,107 @@ mod tests {
 
     #[test]
     fn parses_progress_lines() {
-        let (p, d, item) = parse_progress("PROG|  45.3%|2.10MiB/s|00:12|NA").unwrap();
+        let (p, d) = parse_progress("PROG|  45.3%|2.10MiB/s|00:12").unwrap();
         assert!((p - 0.453).abs() < 1e-4);
         assert_eq!(d, "2.10MiB/s · ETA 00:12");
-        assert_eq!(item, None);
-        let (_, d, item) = parse_progress("PROG|10.0%|Unknown B/s|Unknown|3").unwrap();
-        assert_eq!((d.as_str(), item), ("Unknown B/s · ETA Unknown", Some(3)));
+        let (_, d) = parse_progress("PROG|10.0%|Unknown B/s|Unknown").unwrap();
+        assert_eq!(d, "Unknown B/s · ETA Unknown");
         assert!(parse_progress("C:\\file.mp4").is_none());
     }
 
     #[test]
-    fn audio_formats_extract_audio() {
+    fn format_selectors() {
         assert_eq!(
-            format_args("MP3", true)[..3],
-            ["-x", "--audio-format", "mp3"]
+            format_args("MP3", "", true)[..4],
+            ["-f", "ba/b", "-x", "--audio-format"]
         );
-        assert_eq!(format_args("MP4", false), ["-f", "b[ext=mp4]/b"]);
+        assert_eq!(format_args("MP4", "pt", false), ["-f", "b[ext=mp4]/b"]);
+        // a dub is preferred, the original track is the fallback
+        assert_eq!(
+            format_args("MKV", "pt", true)[1],
+            "bv*+ba[language^=pt]/bv*+ba/b"
+        );
+        assert!(
+            format_args("MP4", "pt", true)[1]
+                .starts_with("bv*[ext=mp4]+ba[ext=m4a][language^=pt]/")
+        );
     }
 
     #[test]
-    fn job_args_cover_subtitles_and_playlists() {
+    fn job_args_cover_subtitles_and_lists() {
         let mut job = Job {
             url: String::new(),
             format: "MP4",
+            audio: String::new(),
             dest: PathBuf::new(),
             sub_mode: SUB_MODES[2],
             sub_lang: "pt",
-            items: Some("1,3".into()),
+            list: Some(("Canal: 100% \"bom\"".into(), vec![])),
+            cookies: None,
         };
         let a = job_args(&job, true).join(" ");
         assert!(
-            a.contains(r"--write-auto-subs --sub-langs pt(-[A-Za-z0-9]+)? --convert-subs srt"),
+            a.contains(
+                r"--write-auto-subs --sub-langs pt(-[A-Za-z0-9]+)? --convert-subs srt --embed-subs"
+            ),
             "{a}"
         );
-        assert!(
-            a.contains("--playlist-items 1,3 -o %(playlist_title)s/"),
-            "{a}"
-        );
+        assert!(a.contains("--sleep-subtitles 5"), "{a}");
+        assert!(a.contains("-o Canal_ 100%% _bom_/%(title)"), "{a}");
         job.format = "MP3"; // audio: never subtitles
-        job.items = None;
+        job.list = None;
         let a = job_args(&job, true).join(" ");
         assert!(!a.contains("subs") && a.contains("--no-playlist"), "{a}");
+    }
+
+    #[test]
+    fn channel_tabs_are_flattened() {
+        let v = serde_json::json!([
+            {"title": "Ch - Videos", "entries": [
+                {"title": "A", "url": "https://y/a", "duration": 61.0},
+                {"title": "B", "url": "https://y/b"}
+            ]},
+            {"title": "Ch - Shorts", "entries": [{"title": "C", "url": "https://y/c"}]}
+        ]);
+        let mut out = Vec::new();
+        collect_entries(&v, "Ch", "", &mut out);
+        let got: Vec<_> = out
+            .iter()
+            .map(|e| (e.title.as_str(), e.section.as_str(), e.url.as_str()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("A", "Videos", "https://y/a"),
+                ("B", "Videos", "https://y/b"),
+                ("C", "Shorts", "https://y/c")
+            ]
+        );
+        assert_eq!(out[0].duration, "1:01");
+    }
+
+    #[test]
+    fn audio_tracks_one_per_language_original_first() {
+        let f = serde_json::json!([
+            {"vcodec": "none", "acodec": "mp4a", "language": "pt", "format_note": "Português - dubbed"},
+            {"vcodec": "none", "acodec": "mp4a", "language": "pt", "format_note": "Portuguese, low"},
+            {"vcodec": "none", "acodec": "opus", "language": "en-US", "language_preference": 10, "format_note": "American English - original (original)"},
+            {"vcodec": "none", "acodec": "mp4a", "language": "ta", "format_note": "தமிழ் - dubbed"},
+            {"vcodec": "none", "acodec": "mp4a", "language": "ta", "format_note": "Tamil, low"},
+            {"vcodec": "avc1", "acodec": "none", "language": "fr"}
+        ]);
+        let t = audio_tracks(&f);
+        let got: Vec<_> = t
+            .iter()
+            .map(|t| (t.code.as_str(), t.label.as_str(), t.original))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("en-US", "Inglês (en-US)", true),
+                ("pt", "Português", false),
+                ("ta", "Tamil", false)
+            ]
+        );
     }
 }

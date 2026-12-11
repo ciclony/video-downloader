@@ -1,5 +1,8 @@
 #![windows_subsystem = "windows"] // no console window on Windows
 
+#[cfg(windows)]
+mod browser; // Linux runs it as a separate binary, see src/bin/video-downloader-browser.rs
+mod cookies;
 mod platform;
 mod ytdlp;
 
@@ -12,10 +15,13 @@ use ytdlp::{AUDIO_FORMATS, Info, Job, Progress, SUB_LANGS, SUB_MODES, VIDEO_FORM
 const ACCENT: Color32 = Color32::from_rgb(124, 92, 255);
 const CARD: Color32 = Color32::from_rgb(24, 24, 36);
 const MUTED: Color32 = Color32::from_rgb(150, 150, 175);
-const GITHUB: &str = "https://github.com/ciclony";
+const REPO: &str = "https://github.com/ciclony/video-downloader";
 
 enum Msg {
-    Ready(Result<PathBuf, String>, bool),
+    /// yt-dlp, ffmpeg found, saved session cookies
+    Ready(Result<PathBuf, String>, bool, Option<String>),
+    /// browser closed: merged cookie jar and, if it could not be encrypted to disk, why
+    Browser(Result<(String, Option<String>), String>),
     Info(String, Result<Info, String>),
     Progress(Progress),
     Extractors(Vec<String>),
@@ -27,6 +33,7 @@ enum Msg {
 struct Outcome {
     files: Vec<String>,
     error: Option<String>,
+    sub_failures: usize,
 }
 
 struct App {
@@ -41,6 +48,8 @@ struct App {
     info_url: String,
     info: Option<Result<Info, String>>,
     format: &'static str,
+    /// audio language to prefer ("" = original track)
+    audio: String,
     sub_mode: &'static str,
     sub_lang: &'static str,
     downloading: bool,
@@ -53,6 +62,13 @@ struct App {
     about: bool,
     extractors: Option<Vec<String>>,
     filter: String,
+    /// login/verification cookies (Netscape format), decrypted in memory only
+    cookies: Option<String>,
+    /// set when the jar could not be encrypted to disk: it lasts until the app closes
+    cookies_unsaved: Option<String>,
+    browser_busy: bool,
+    browser_error: Option<String>,
+    accounts: bool,
 }
 
 impl App {
@@ -72,6 +88,7 @@ impl App {
             info_url: String::new(),
             info: None,
             format: "MP4",
+            audio: String::new(),
             sub_mode: SUB_MODES[0],
             sub_lang: SUB_LANGS[0].0,
             downloading: false,
@@ -83,9 +100,15 @@ impl App {
             about: false,
             extractors: None,
             filter: String::new(),
+            cookies: None,
+            cookies_unsaved: None,
+            browser_busy: false,
+            browser_error: None,
+            accounts: false,
         };
         app.spawn(&cc.egui_ctx, || {
-            Msg::Ready(ytdlp::ensure_ytdlp(), ytdlp::has_ffmpeg())
+            cookies::wipe_leftovers();
+            Msg::Ready(ytdlp::ensure_ytdlp(), ytdlp::has_ffmpeg(), cookies::load())
         });
         app
     }
@@ -106,8 +129,9 @@ impl App {
     fn handle_messages(&mut self, ctx: &egui::Context) {
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
-                Msg::Ready(res, ffmpeg) => {
+                Msg::Ready(res, ffmpeg, jar) => {
                     self.ffmpeg = ffmpeg;
+                    self.cookies = jar;
                     if let Ok(bin) = &res {
                         let bin = bin.clone();
                         self.spawn(ctx, move || Msg::Extractors(ytdlp::list_extractors(&bin)));
@@ -116,21 +140,46 @@ impl App {
                 }
                 Msg::Info(url, res) if url == self.info_url => self.info = Some(res),
                 Msg::Info(..) => {} // stale answer for a link that was since edited
-                Msg::Progress(Progress::Percent(p, text, item)) => {
-                    (self.progress, self.progress_text) = (p, text);
-                    if let (Some(i), Some((cur, _))) = (item, &mut self.item) {
-                        *cur = i;
-                    }
+                Msg::Progress(Progress::Percent(p, text)) => {
+                    (self.progress, self.progress_text) = (p, text)
                 }
-                Msg::Progress(Progress::Done { files, error }) => {
+                Msg::Progress(Progress::Next) => {
+                    if let Some((cur, total)) = &mut self.item {
+                        *cur = (*cur + 1).min(*total);
+                    }
+                    (self.progress, self.progress_text) = (0.0, "Iniciando…".into());
+                }
+                Msg::Progress(Progress::Done {
+                    files,
+                    error,
+                    sub_failures,
+                }) => {
                     self.downloading = false;
-                    self.result = Some(Outcome { files, error });
+                    self.result = Some(Outcome {
+                        files,
+                        error,
+                        sub_failures,
+                    });
                 }
                 Msg::Folder(Some(dir)) => {
                     ytdlp::save_dest(&dir);
                     self.dest = dir;
                 }
                 Msg::Folder(None) => {} // dialog cancelled
+                Msg::Browser(res) => {
+                    self.browser_busy = false;
+                    match res {
+                        Ok((jar, unsaved)) => {
+                            self.cookies = Some(jar);
+                            self.cookies_unsaved = unsaved;
+                            self.browser_error = None;
+                            // try the link again, now with the session
+                            self.info_url.clear();
+                            self.result = None;
+                        }
+                        Err(e) => self.browser_error = Some(e),
+                    }
+                }
                 Msg::Extractors(list) => self.extractors = Some(list),
                 Msg::Ffmpeg(res) => {
                     self.ffmpeg_busy = false;
@@ -155,9 +204,63 @@ impl App {
         }
         self.info_url = url.clone();
         self.info = None;
+        let jar = self.cookies.clone();
         self.spawn(ctx, move || {
-            Msg::Info(url.clone(), ytdlp::fetch_info(&bin, &url))
+            Msg::Info(url.clone(), ytdlp::fetch_info(&bin, &url, jar.as_deref()))
         });
+    }
+
+    /// Opens the embedded browser; its cookies are merged into the session when it closes.
+    fn open_browser(&mut self, ctx: &egui::Context, url: String) {
+        self.browser_busy = true;
+        self.browser_error = None;
+        let old = self.cookies.clone().unwrap_or_default();
+        self.spawn(ctx, move || {
+            Msg::Browser(cookies::browse(&url).map(|new| {
+                let jar = cookies::merge(&old, &new);
+                let unsaved = cookies::save(&jar).err();
+                (jar, unsaved)
+            }))
+        });
+    }
+
+    /// Where to open the browser: the link being downloaded, else YouTube.
+    fn browser_url(&self) -> String {
+        let url = self.url.trim();
+        if url.starts_with("http://") || url.starts_with("https://") {
+            url.to_string()
+        } else {
+            "https://www.youtube.com".into()
+        }
+    }
+
+    /// "Open browser" offer under errors a login or bot check can fix.
+    fn login_offer(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal_wrapped(|ui| {
+            if self.browser_busy {
+                ui.spinner();
+                ui.label("Navegador aberto: faça a verificação ou o login e feche a janela.");
+            } else if ui
+                .button("Abrir navegador para verificar / fazer login")
+                .clicked()
+            {
+                let url = self.browser_url();
+                self.open_browser(ui.ctx(), url);
+            }
+        });
+        if platform::detect(&self.browser_url()).name == "YouTube" {
+            ui.label(
+                RichText::new(
+                    "No YouTube, o aviso \"não sou um robô\" só é liberado entrando com uma conta \
+                     Google no navegador (o botão \"Fazer login\" no canto da página).",
+                )
+                .size(13.0)
+                .color(MUTED),
+            );
+        }
+        if let Some(e) = &self.browser_error {
+            ui.colored_label(Color32::LIGHT_RED, e);
+        }
     }
 
     /// Info of the link currently in the field, once loaded.
@@ -177,22 +280,25 @@ impl App {
 
     fn start_download(&mut self, ctx: &egui::Context) {
         let Some(bin) = self.bin() else { return };
-        let entries = self.current_info().and_then(|i| i.entries.as_ref());
-        let picked: Option<Vec<String>> = entries.map(|e| {
-            (1..)
-                .zip(e)
-                .filter(|(_, e)| e.selected)
-                .map(|(i, _)| i.to_string())
-                .collect()
+        let list = self.current_info().and_then(|i| {
+            let urls = i
+                .entries
+                .as_ref()?
+                .iter()
+                .filter(|e| e.selected)
+                .map(|e| e.url.clone());
+            Some((i.title.clone(), urls.collect::<Vec<_>>()))
         });
-        self.item = picked.as_ref().map(|p| (1, p.len()));
+        self.item = list.as_ref().map(|(_, urls)| (0, urls.len()));
         let job = Job {
             url: self.url.trim().to_string(),
             format: self.format,
+            audio: self.audio.clone(),
             dest: self.dest.clone(),
             sub_mode: self.sub_mode,
             sub_lang: self.sub_lang,
-            items: picked.map(|p| p.join(",")),
+            list,
+            cookies: self.cookies.clone(),
         };
         (
             self.downloading,
@@ -233,8 +339,80 @@ impl App {
                 {
                     self.about = true;
                 }
+                let icon = egui::Image::new(egui::include_image!("../assets/ui/user.svg"))
+                    .fit_to_exact_size(vec2(16.0, 16.0));
+                if ui
+                    .add(egui::Button::image_and_text(icon, "Contas"))
+                    .on_hover_text(
+                        "Navegador embutido: verificação \"não sou um robô\" e login em sites",
+                    )
+                    .clicked()
+                {
+                    self.accounts = true;
+                }
             });
         });
+    }
+
+    fn accounts_modal(&mut self, ui: &mut egui::Ui) {
+        let modal = egui::Modal::new(egui::Id::unique("accounts")).show(ui.ctx(), |ui| {
+            ui.set_width(480.0);
+            ui.label(RichText::new("Contas e verificação").size(20.0).strong());
+            ui.add_space(4.0);
+            ui.label(
+                "Alguns sites pedem para confirmar que você não é um robô ou exigem login \
+                 (ex.: YouTube bloqueando downloads, vídeos privados no Vimeo). Abra o navegador \
+                 embutido, faça a verificação ou entre na sua conta e feche a janela: a sessão \
+                 passa a ser usada nos downloads.",
+            );
+            ui.label(
+                RichText::new(
+                    "Segurança: o navegador abre em modo privado; os cookies ficam criptografados \
+                     (AES-256) com a chave no cofre de senhas do sistema e nunca são enviados a \
+                     terceiros. Dica: no YouTube, prefira uma conta secundária, pois contas usadas \
+                     com ferramentas de download podem ser limitadas.",
+                )
+                .size(13.0)
+                .color(MUTED),
+            );
+            ui.separator();
+            match &self.cookies {
+                Some(jar) => {
+                    let sites = cookies::sites(jar);
+                    ui.label(RichText::new(format!("Sessões salvas ({})", sites.len())).strong());
+                    egui::ScrollArea::vertical()
+                        .max_height(120.0)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| ui.label(sites.join(", ")));
+                    if let Some(why) = &self.cookies_unsaved {
+                        ui.colored_label(
+                            Color32::from_rgb(250, 200, 90),
+                            format!("Não foi possível guardar com segurança ({why}); a sessão vale até fechar o app."),
+                        );
+                    }
+                }
+                None => {
+                    ui.label(RichText::new("Nenhuma sessão salva.").color(MUTED));
+                }
+            }
+            ui.add_space(6.0);
+            self.login_offer(ui);
+            ui.horizontal(|ui| {
+                if self.cookies.is_some() && ui.button("Apagar sessões salvas").clicked() {
+                    cookies::clear();
+                    self.cookies = None;
+                    self.cookies_unsaved = None;
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("Fechar").clicked() {
+                        ui.close();
+                    }
+                });
+            });
+        });
+        if modal.should_close() {
+            self.accounts = false;
+        }
     }
 
     fn input_card(&mut self, ui: &mut egui::Ui) {
@@ -288,8 +466,13 @@ impl App {
                         }
                     });
                 ui.add_space(12.0);
+                ui.label(RichText::new("Áudio").color(MUTED));
+                self.audio_picker(ui);
+            });
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
                 ui.label(RichText::new("Legendas").color(MUTED));
-                // subtitles only make sense next to a video file
+                // subtitles only make sense inside a video file
                 let is_video = VIDEO_FORMATS.contains(&self.format);
                 ui.add_enabled_ui(is_video, |ui| self.subtitle_picker(ui));
             });
@@ -326,6 +509,42 @@ impl App {
                 });
             });
         });
+    }
+
+    /// Single video: its real audio tracks (YouTube dubs). Playlists/channels: common
+    /// languages, used for each video that has them (others keep the original audio).
+    fn audio_picker(&mut self, ui: &mut egui::Ui) {
+        let info = self.current_info();
+        let options: Vec<(String, String)> = match info {
+            Some(i) if i.entries.is_none() => i
+                .audio_tracks
+                .iter()
+                .filter(|t| !t.original)
+                .map(|t| (t.code.clone(), t.label.clone()))
+                .collect(),
+            Some(_) => SUB_LANGS
+                .iter()
+                .map(|(c, n)| (c.to_string(), n.to_string()))
+                .collect(),
+            None => vec![],
+        };
+        let original = info
+            .and_then(|i| i.audio_tracks.iter().find(|t| t.original))
+            .map_or("Original".into(), |t| format!("Original · {}", t.label));
+        let selected = options
+            .iter()
+            .find(|o| o.0 == self.audio)
+            .map_or(original.clone(), |o| o.1.clone());
+        egui::ComboBox::from_id_salt("audio")
+            .selected_text(selected)
+            .width(190.0)
+            .height(400.0)
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut self.audio, String::new(), original);
+                for (code, name) in options {
+                    ui.selectable_value(&mut self.audio, code, name);
+                }
+            });
     }
 
     fn subtitle_picker(&mut self, ui: &mut egui::Ui) {
@@ -427,7 +646,7 @@ impl App {
                         format!("{:.0}%  ·  {}", self.progress * 100.0, self.progress_text)
                     };
                     if let Some((cur, total)) = self.item {
-                        text = format!("Vídeo {cur} de {total}  ·  {text}");
+                        text = format!("Vídeo {} de {total}  ·  {text}", cur.max(1));
                     }
                     ui.add(
                         egui::ProgressBar::new(self.progress)
@@ -436,7 +655,11 @@ impl App {
                             .desired_height(24.0),
                     );
                 }
-                Some(Outcome { files, error }) => {
+                Some(Outcome {
+                    files,
+                    error,
+                    sub_failures,
+                }) => {
                     if let Some(last) = files.last() {
                         let last = last.clone();
                         ui.horizontal(|ui| {
@@ -459,8 +682,21 @@ impl App {
                         };
                         ui.colored_label(Color32::LIGHT_RED, format!("{prefix}: {e}"));
                     }
+                    if *sub_failures > 0 {
+                        ui.colored_label(
+                            Color32::from_rgb(250, 200, 90),
+                            format!(
+                                "A plataforma recusou {sub_failures} legenda(s) (limite de requisições); \
+                                 esses vídeos foram salvos sem legenda. Tente baixá-los de novo mais tarde."
+                            ),
+                        );
+                    }
                 }
             });
+        }
+        let error = self.result.as_ref().and_then(|r| r.error.as_deref());
+        if error.is_some_and(cookies::needs_login) {
+            card(ui, |ui| self.login_offer(ui));
         }
     }
 
@@ -469,6 +705,16 @@ impl App {
             return;
         }
         let platform = platform::detect(&self.info_url).name;
+        if let Some(Err(e)) = &self.info {
+            let e = e.clone();
+            card(ui, |ui| {
+                ui.colored_label(Color32::LIGHT_RED, &e);
+                if cookies::needs_login(&e) {
+                    self.login_offer(ui);
+                }
+            });
+            return;
+        }
         card(ui, |ui| match &mut self.info {
             None => {
                 ui.horizontal(|ui| {
@@ -514,11 +760,14 @@ impl App {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
                 ui.label("Feito por");
-                ui.hyperlink_to(RichText::new("ciclony").strong(), GITHUB);
+                ui.label(RichText::new("ciclony").strong());
                 ui.label("·");
                 ui.hyperlink_to(
-                    format!("{} github.com/ciclony", egui::special_emojis::GITHUB),
-                    GITHUB,
+                    format!(
+                        "{} github.com/ciclony/video-downloader",
+                        egui::special_emojis::GITHUB
+                    ),
+                    REPO,
                 );
             });
             ui.separator();
@@ -580,6 +829,9 @@ impl eframe::App for App {
         });
         if self.about {
             self.about_modal(ui);
+        }
+        if self.accounts {
+            self.accounts_modal(ui);
         }
     }
 }
@@ -652,6 +904,16 @@ fn playlist(ui: &mut egui::Ui, entries: &mut [ytdlp::Entry]) {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.add_space(8.0);
                         ui.label(RichText::new(&e.duration).color(MUTED));
+                        // channel tab the video came from
+                        let tab = match e.section.as_str() {
+                            "Videos" => "Vídeo",
+                            "Shorts" => "Short",
+                            "Live" => "Ao vivo",
+                            other => other,
+                        };
+                        if !tab.is_empty() {
+                            ui.label(RichText::new(tab).size(12.0).color(MUTED));
+                        }
                         let title = egui::Label::new(format!("{}. {}", i + 1, e.title))
                             .truncate()
                             .sense(egui::Sense::click());
@@ -712,6 +974,10 @@ fn setup_style(ctx: &egui::Context) {
 }
 
 fn main() -> eframe::Result {
+    #[cfg(windows)]
+    if std::env::args().nth(1).as_deref() == Some("--browser") {
+        browser::run(&std::env::args().nth(2).unwrap_or_default());
+    }
     let viewport = egui::ViewportBuilder::default()
         .with_title("Video Downloader")
         .with_app_id("video-downloader")
@@ -825,9 +1091,28 @@ mod screenshots {
             "{}",
             out.files[0]
         );
+        // channel: its Videos and Shorts tabs are listed together
+        h.state_mut().url = "https://www.youtube.com/@BranchLink".into();
+        h.state_mut().result = None;
+        wait(&mut h, |a| {
+            a.current_info().is_some_and(|i| i.entries.is_some())
+        });
+        let tabs: Vec<String> = entries(h.state_mut())
+            .iter()
+            .map(|e| e.section.clone())
+            .collect();
+        assert!(
+            tabs.contains(&"Videos".into()) && tabs.contains(&"Shorts".into()),
+            "{tabs:?}"
+        );
+        assert!(
+            entries(h.state_mut())
+                .iter()
+                .all(|e| e.url.starts_with("https://"))
+        );
+
         h.state_mut().format = "MP4";
         h.state_mut().url = "https://www.youtube.com/watch?v=aqz-KE-bpKQ".into();
-        h.state_mut().result = None;
         wait(&mut h, |a| a.current_info().is_some());
         settle(&mut h);
 
@@ -846,8 +1131,15 @@ mod screenshots {
         h.get_by_label("Fechar").click();
         settle(&mut h);
 
+        h.get_by_label("Contas").click();
+        settle(&mut h);
+        save(&mut h, "accounts");
+        h.get_by_label("Fechar").click();
+        settle(&mut h);
+
         h.state_mut().url = "https://www.youtube.com/watch?v=jNQXAC9IVRw".into();
         h.state_mut().format = "MP3";
+        h.state_mut().audio = "pt".into(); // no such dub: must fall back to the original
         wait(&mut h, |a| a.current_info().is_some());
         settle(&mut h);
         h.get_by_label("Baixar").click();
@@ -861,8 +1153,8 @@ mod screenshots {
             "{path}"
         );
 
-        // video + automatic Portuguese subtitles (.srt next to it; YouTube may rate-limit
-        // subtitle requests with HTTP 429, which yt-dlp -i turns into a warning)
+        // video + automatic Portuguese subtitles embedded as a track (YouTube may refuse the
+        // subtitle with HTTP 429, which is reported in sub_failures instead of failing)
         h.state_mut().format = "MP4";
         h.state_mut().sub_lang = "pt";
         h.state_mut().result = None;
@@ -872,5 +1164,13 @@ mod screenshots {
         assert!(out.error.is_none(), "{:?}", out.error);
         let video = std::path::Path::new(&out.files[0]);
         assert_eq!(video.extension().unwrap(), "mp4", "{video:?}");
+        let loose_srt = std::fs::read_dir(video.parent().unwrap())
+            .unwrap()
+            .flatten()
+            .any(|f| f.file_name().to_string_lossy().ends_with(".srt"));
+        assert!(
+            !loose_srt,
+            "subtitles must be embedded, not left next to the video"
+        );
     }
 }
