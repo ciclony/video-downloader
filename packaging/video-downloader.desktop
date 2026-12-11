@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Video Downloader
+Comment=Baixe vídeos e áudios de milhares de sites (yt-dlp)
+Exec=video-downloader %u
+Icon=video-downloader
+Categories=AudioVideo;Network;
+Terminal=false
