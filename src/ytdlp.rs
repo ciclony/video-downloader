@@ -11,6 +11,12 @@ const YTDLP_URL: &str = if cfg!(windows) {
 } else {
     "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux"
 };
+/// YouTube needs a JS runtime to solve its "n challenge" (else only images are listed).
+const DENO_URL: &str = if cfg!(windows) {
+    "https://github.com/denoland/deno/releases/latest/download/deno-x86_64-pc-windows-msvc.zip"
+} else {
+    "https://github.com/denoland/deno/releases/latest/download/deno-x86_64-unknown-linux-gnu.zip"
+};
 const FFMPEG_URL: &str = "https://github.com/yt-dlp/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip";
 const EXE: &str = if cfg!(windows) { ".exe" } else { "" };
 
@@ -202,9 +208,17 @@ pub fn install_ffmpeg() -> Result<(), String> {
     let dir = data_dir().join("ffmpeg");
     let zip_path = data_dir().join("ffmpeg.zip");
     download_file(FFMPEG_URL, &zip_path)?;
-    let mut zip = zip::ZipArchive::new(std::fs::File::open(&zip_path).map_err(|e| e.to_string())?)
+    unzip(&zip_path, &dir, &["ffmpeg.exe", "ffprobe.exe"])?;
+    private_ffmpeg()
+        .map(|_| ())
+        .ok_or_else(|| "ffmpeg.exe não encontrado no pacote".into())
+}
+
+/// Extracts the named files (from any folder in the zip) into `dir`, then deletes the zip.
+fn unzip(zip_path: &Path, dir: &Path, names: &[&str]) -> Result<(), String> {
+    let mut zip = zip::ZipArchive::new(std::fs::File::open(zip_path).map_err(|e| e.to_string())?)
         .map_err(|e| e.to_string())?;
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     for i in 0..zip.len() {
         let mut entry = zip.by_index(i).map_err(|e| e.to_string())?;
         let name = entry
@@ -214,15 +228,49 @@ pub fn install_ffmpeg() -> Result<(), String> {
             .next()
             .unwrap_or_default()
             .to_string();
-        if name == "ffmpeg.exe" || name == "ffprobe.exe" {
-            let mut out = std::fs::File::create(dir.join(name)).map_err(|e| e.to_string())?;
+        if names.contains(&name.as_str()) {
+            let path = dir.join(&name);
+            let mut out = std::fs::File::create(&path).map_err(|e| e.to_string())?;
             std::io::copy(&mut entry, &mut out).map_err(|e| e.to_string())?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+                    .map_err(|e| e.to_string())?;
+            }
         }
     }
     let _ = std::fs::remove_file(zip_path);
-    private_ffmpeg()
-        .map(|_| ())
-        .ok_or_else(|| "ffmpeg.exe não encontrado no pacote".into())
+    Ok(())
+}
+
+/// Where the app keeps its own Deno (downloaded on first run unless one is on PATH).
+fn private_deno() -> PathBuf {
+    data_dir().join("deno").join(format!("deno{EXE}"))
+}
+
+/// Makes sure yt-dlp has a JS runtime; failures only cost YouTube formats, so they are ignored.
+pub fn ensure_deno() {
+    if private_deno().exists() || runs("deno", "--version") {
+        return;
+    }
+    let zip_path = data_dir().join("deno.zip");
+    let _ = download_file(DENO_URL, &zip_path).and_then(|_| {
+        unzip(
+            &zip_path,
+            &data_dir().join("deno"),
+            &[&format!("deno{EXE}")],
+        )
+    });
+}
+
+/// Points yt-dlp at our Deno (yt-dlp finds one on PATH by itself).
+fn js_runtime(c: &mut Command) {
+    let deno = private_deno();
+    if deno.exists() {
+        c.arg("--js-runtimes")
+            .arg(format!("deno:{}", deno.display()));
+    }
 }
 
 fn first_error(stderr: &str) -> String {
@@ -247,6 +295,7 @@ fn with_cookies(c: &mut Command, jar: Option<&str>) -> Result<Option<TempJar>, S
 pub fn fetch_info(bin: &Path, url: &str, jar: Option<&str>) -> Result<Info, String> {
     let mut c = cmd(bin);
     let _tmp = with_cookies(&mut c, jar)?;
+    js_runtime(&mut c);
     let out = c
         .args(["-J", "--flat-playlist", "--no-warnings", "--", url])
         .output()
@@ -509,13 +558,12 @@ pub fn download(bin: &Path, job: &Job, mut on_progress: impl FnMut(Progress)) {
             }
             c.arg("-a").arg(batch);
         }
-        None => {
-            c.args(["--", &job.url]);
-        }
+        None => {}
     }
     if let Some(dir) = private_ffmpeg() {
         c.arg("--ffmpeg-location").arg(dir);
     }
+    js_runtime(&mut c);
     c.args([
         "--newline",
         "--progress",
@@ -524,7 +572,7 @@ pub fn download(bin: &Path, job: &Job, mut on_progress: impl FnMut(Progress)) {
         "--print",
         "before_dl:NEXT",
         "--print",
-        "after_move:filepath",
+        "after_move:FILE|%(filepath)s",
     ])
     .args([
         "--progress-template",
@@ -534,6 +582,9 @@ pub fn download(bin: &Path, job: &Job, mut on_progress: impl FnMut(Progress)) {
     .arg(&job.dest)
     .stdout(Stdio::piped())
     .stderr(Stdio::piped());
+    if job.list.is_none() {
+        c.args(["--", &job.url]); // last: anything after "--" is read as a URL
+    }
 
     let mut child = match c.spawn() {
         Ok(c) => c,
@@ -559,8 +610,12 @@ pub fn download(bin: &Path, job: &Job, mut on_progress: impl FnMut(Progress)) {
         match parse_progress(&line) {
             Some((pct, detail)) => on_progress(Progress::Percent(pct, detail)),
             None if line.trim() == "NEXT" => on_progress(Progress::Next),
-            None if !line.trim().is_empty() => files.push(line.trim().to_string()),
-            None => {}
+            None => {
+                // "NA": yt-dlp prints that for an empty field
+                if let Some(f) = line.trim().strip_prefix("FILE|").filter(|f| *f != "NA") {
+                    files.push(f.to_string());
+                }
+            }
         }
     }
     let ok = child.wait().is_ok_and(|s| s.success());
@@ -740,5 +795,43 @@ mod tests {
                 ("ta", "Tamil", false)
             ]
         );
+    }
+}
+
+/// Live check against YouTube with the saved session: `cargo test -- --ignored dub_selection`
+#[cfg(test)]
+mod live {
+    use super::*;
+
+    #[test]
+    #[ignore = "needs network + a saved session"]
+    fn dub_selection() {
+        let bin = ensure_ytdlp().unwrap();
+        ensure_deno();
+        let jar = crate::cookies::load();
+        let url = "https://www.youtube.com/watch?v=0e3GPea1Tyg"; // has YouTube dubs
+        let info = fetch_info(&bin, url, jar.as_deref()).unwrap();
+        assert!(
+            info.audio_tracks.iter().any(|t| t.code == "pt"),
+            "no pt dub listed"
+        );
+        assert!(info.audio_tracks.first().is_some_and(|t| t.original));
+
+        let mut c = cmd(&bin);
+        let _tmp = with_cookies(&mut c, jar.as_deref()).unwrap();
+        js_runtime(&mut c);
+        let out = c
+            .args(format_args("MP4", "pt", true))
+            .args([
+                "--no-warnings",
+                "--print",
+                "%(format_id)s|%(language)s",
+                "--",
+                url,
+            ])
+            .output()
+            .unwrap();
+        let chosen = String::from_utf8_lossy(&out.stdout);
+        assert!(chosen.trim().ends_with("|pt"), "picked: {chosen}");
     }
 }

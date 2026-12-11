@@ -28,7 +28,7 @@
 - **Navegador embutido (Contas)**: quando um site pede "confirme que você não é um robô" ou exige login (ex.: YouTube bloqueando downloads, vídeos privados no Vimeo), o app oferece abrir um navegador dentro do próprio software. Você entra na conta, fecha a janela e a sessão passa a ser usada nos downloads. Veja [Segurança das sessões](#segurança-das-sessões).
 - **Barra de progresso** com velocidade, tempo restante e "vídeo X de Y" nas playlists, e o botão **Abrir pasta** quando o download termina.
 - **Mais de 1000 sites suportados**: a lista completa fica no modal **Sobre**, com busca.
-- **Sem configuração**: o yt-dlp é baixado sozinho no primeiro uso e mantido atualizado. No Windows, o ffmpeg pode ser instalado com um clique.
+- **Sem configuração**: o yt-dlp e o Deno (que o YouTube exige) são baixados sozinhos no primeiro uso, e o yt-dlp é mantido atualizado. No Windows, o ffmpeg pode ser instalado com um clique.
 - Executável único para **Windows** e **AppImage** para **Linux**.
 
 ## Screenshots
@@ -79,9 +79,9 @@ Também dá para abrir o app já com um link: `video-downloader "https://youtu.b
 | [yt-dlp](https://github.com/yt-dlp/yt-dlp) | Motor de download | **Automático.** O app usa o `yt-dlp` do PATH ou da pasta do executável; se não achar, baixa a versão oficial mais recente. |
 | [ffmpeg](https://ffmpeg.org) | Áudio (MP3…), MKV/WEBM e vídeo em alta qualidade (junta as faixas de áudio e vídeo) | **Windows:** botão *Instalar ffmpeg automaticamente* no app. **Linux:** `sudo apt install ffmpeg` (ou equivalente). Sem ffmpeg, o MP4 é baixado em arquivo único, com qualidade menor. |
 | WebView2 / WebKitGTK | Navegador embutido (botão **Contas**) | **Windows 10/11:** já vem instalado. **Linux:** `sudo apt install libwebkit2gtk-4.1-0` (ou equivalente); sem ele, só o navegador embutido fica indisponível. |
-| [Deno](https://deno.com) *(opcional)* | Recomendado pelo yt-dlp para obter todos os formatos do YouTube | `winget install DenoLand.Deno` ou `curl -fsSL https://deno.land/install.sh \| sh` |
+| [Deno](https://deno.com) | Resolve o desafio JavaScript do YouTube; sem ele, só aparecem imagens (“Requested format is not available”) | Automático: o app baixa no primeiro uso (~100 MB), a menos que já exista um `deno` no PATH. |
 
-O yt-dlp e o ffmpeg instalados pelo app ficam em `%LOCALAPPDATA%\video-downloader` (Windows) ou `~/.local/share/video-downloader` (Linux).
+O yt-dlp, o Deno e o ffmpeg instalados pelo app ficam em `%LOCALAPPDATA%\video-downloader` (Windows) ou `~/.local/share/video-downloader` (Linux).
 
 ## Segurança das sessões
 
@@ -99,6 +99,7 @@ O navegador embutido foi pensado para não vazar seus dados de login:
 
 - **"Sign in to confirm you're not a bot"**: o YouTube limitou seu IP. Clique em **Abrir navegador para verificar / fazer login** (ou em **Contas**), entre numa conta Google e feche a janela. Outra opção é esperar (de minutos a algumas horas).
 - **"A plataforma recusou N legenda(s)"**: o YouTube respondeu HTTP 429 aos pedidos de legenda. Os vídeos foram salvos sem ela; baixe-os de novo mais tarde.
+- **“Requested format is not available” no YouTube**: o Deno não foi baixado (sem internet na primeira abertura?). Reabra o app ou instale com `winget install DenoLand.Deno`.
 - **MP3/MKV/WEBM ou legendas não funcionam**: falta o ffmpeg (veja a tabela acima).
 
 ## Compilar a partir do código

@@ -18,6 +18,8 @@ use crate::ytdlp::data_dir;
 const SERVICE: &str = "video-downloader";
 const KEY_NAME: &str = "cookie-encryption-key";
 const TEMP_PREFIX: &str = "cookies-tmp-";
+/// Google sign-in that hands the session over to youtube.com afterwards.
+pub const YOUTUBE_SIGNIN: &str = "https://accounts.google.com/ServiceLogin?service=youtube&continue=https%3A%2F%2Fwww.youtube.com%2Fsignin%3Faction_handle_signin%3Dtrue%26next%3D%252F";
 
 fn store() -> PathBuf {
     data_dir().join("cookies.bin")
@@ -156,9 +158,19 @@ pub fn wipe_leftovers() {
     }
 }
 
-/// Opens the embedded browser at `url` and returns its cookies when the user closes it.
-pub fn browse(url: &str) -> Result<String, String> {
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+/// Opens the embedded browser at `url`, restoring the `saved` session, and returns its
+/// cookies when the user closes it. Both jars travel through pipes, never argv or disk.
+pub fn browse(url: &str, saved: &str) -> Result<String, String> {
+    browse_with(
+        std::env::current_exe().map_err(|e| e.to_string())?,
+        url,
+        saved,
+    )
+}
+
+fn browse_with(exe: PathBuf, url: &str, saved: &str) -> Result<String, String> {
+    use std::io::Write;
+    use std::process::Stdio;
     let mut c = if cfg!(windows) {
         let mut c = Command::new(exe);
         c.arg("--browser");
@@ -167,10 +179,19 @@ pub fn browse(url: &str) -> Result<String, String> {
         // separate binary on Linux, so the main app starts even without WebKitGTK
         Command::new(exe.with_file_name("video-downloader-browser"))
     };
-    let out = c
+    let mut child = c
         .arg(url)
-        .output()
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .map_err(|e| format!("Não foi possível abrir o navegador: {e}"))?;
+    // dropping stdin after writing closes it, so the browser stops reading
+    let _ = child
+        .stdin
+        .take()
+        .map(|mut s| s.write_all(saved.as_bytes()));
+    let out = child.wait_with_output().map_err(|e| e.to_string())?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
         let hint = if cfg!(windows) {
@@ -181,6 +202,22 @@ pub fn browse(url: &str) -> Result<String, String> {
         return Err(format!("O navegador embutido falhou{hint}: {err}"));
     }
     String::from_utf8(out.stdout).map_err(|e| e.to_string())
+}
+
+/// Google login that never reached youtube.com (window closed on a Google page).
+pub fn youtube_login_missing(jar: &str) -> bool {
+    let has = |domain: &str, name: &str| {
+        jar.lines().any(|l| {
+            let f: Vec<&str> = l.split('\t').collect();
+            f.len() == 7
+                && f[0]
+                    .trim_start_matches("#HttpOnly_")
+                    .trim_start_matches('.')
+                    == domain
+                && f[5] == name
+        })
+    };
+    has("google.com", "SID") && !has("youtube.com", "SID") && !has("youtube.com", "LOGIN_INFO")
 }
 
 /// Errors that a logged-in / verified session can fix.
@@ -233,6 +270,32 @@ mod tests {
             "This video is only available for registered users. Use --cookies"
         ));
         assert!(!needs_login("Requested format is not available"));
+    }
+
+    #[test]
+    fn spots_google_login_that_missed_youtube() {
+        let google = ".google.com	TRUE	/	TRUE	0	SID	x
+";
+        let yt = "#HttpOnly_.youtube.com	TRUE	/	TRUE	0	LOGIN_INFO	x
+";
+        assert!(youtube_login_missing(google));
+        assert!(!youtube_login_missing(&format!("{google}{yt}")));
+        assert!(!youtube_login_missing("")); // no login at all is not this case
+    }
+
+    /// Reopens the browser with the saved session and saves what it returns, like the app's
+    /// Contas button: `cargo test -- --ignored refresh_session` (close the window to finish)
+    #[test]
+    #[ignore = "opens the browser on the saved session"]
+    fn refresh_session() {
+        let old = load().expect("no saved session");
+        let app = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/release/video-downloader.exe");
+        let jar = merge(&old, &browse_with(app, YOUTUBE_SIGNIN, &old).unwrap());
+        save(&jar).unwrap();
+        assert!(
+            !youtube_login_missing(&jar),
+            "login still not on youtube.com"
+        );
     }
 
     /// Uses the real OS credential store: `cargo test -- --ignored keyring_roundtrip`

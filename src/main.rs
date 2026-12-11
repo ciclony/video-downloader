@@ -108,7 +108,11 @@ impl App {
         };
         app.spawn(&cc.egui_ctx, || {
             cookies::wipe_leftovers();
-            Msg::Ready(ytdlp::ensure_ytdlp(), ytdlp::has_ffmpeg(), cookies::load())
+            Msg::Ready(
+                ytdlp::ensure_ytdlp().inspect(|_| ytdlp::ensure_deno()),
+                ytdlp::has_ffmpeg(),
+                cookies::load(),
+            )
         });
         app
     }
@@ -170,9 +174,12 @@ impl App {
                     self.browser_busy = false;
                     match res {
                         Ok((jar, unsaved)) => {
+                            self.browser_error = cookies::youtube_login_missing(&jar).then(|| {
+                                "O login no Google foi salvo, mas ainda não chegou ao YouTube. Abra o                                  navegador de novo (não precisa logar outra vez) e espere a página do                                  YouTube carregar antes de fechar."
+                                    .to_string()
+                            });
                             self.cookies = Some(jar);
                             self.cookies_unsaved = unsaved;
-                            self.browser_error = None;
                             // try the link again, now with the session
                             self.info_url.clear();
                             self.result = None;
@@ -216,7 +223,7 @@ impl App {
         self.browser_error = None;
         let old = self.cookies.clone().unwrap_or_default();
         self.spawn(ctx, move || {
-            Msg::Browser(cookies::browse(&url).map(|new| {
+            Msg::Browser(cookies::browse(&url, &old).map(|new| {
                 let jar = cookies::merge(&old, &new);
                 let unsaved = cookies::save(&jar).err();
                 (jar, unsaved)
@@ -224,13 +231,20 @@ impl App {
         });
     }
 
-    /// Where to open the browser: the link being downloaded, else YouTube.
+    /// The link is a YouTube one (or there is none, and YouTube is the default).
+    fn for_youtube(&self) -> bool {
+        let url = self.url.trim();
+        url.is_empty() || platform::detect(url).name == "YouTube"
+    }
+
+    /// Where to open the browser: YouTube's sign-in (Google logs in, then hands the session
+    /// over to youtube.com), else the link being downloaded.
     fn browser_url(&self) -> String {
         let url = self.url.trim();
-        if url.starts_with("http://") || url.starts_with("https://") {
-            url.to_string()
+        if self.for_youtube() || !url.starts_with("http") {
+            cookies::YOUTUBE_SIGNIN.into()
         } else {
-            "https://www.youtube.com".into()
+            url.to_string()
         }
     }
 
@@ -248,7 +262,7 @@ impl App {
                 self.open_browser(ui.ctx(), url);
             }
         });
-        if platform::detect(&self.browser_url()).name == "YouTube" {
+        if self.for_youtube() {
             ui.label(
                 RichText::new(
                     "No YouTube, o aviso \"não sou um robô\" só é liberado entrando com uma conta \
@@ -1085,7 +1099,7 @@ mod screenshots {
         wait(&mut h, |a| a.result.is_some());
         let out = h.state().result.as_ref().unwrap();
         assert!(out.error.is_none(), "{:?}", out.error);
-        assert_eq!(out.files.len(), 1);
+        assert_eq!(out.files.len(), 1, "{:?}", out.files);
         assert!(
             out.files[0].contains("Blender Conference 2025"),
             "{}",
@@ -1131,11 +1145,19 @@ mod screenshots {
         h.get_by_label("Fechar").click();
         settle(&mut h);
 
+        // sample session in the screenshot: the real one would show the tester's sites
+        let real = h.state_mut().cookies.replace(
+            ".vimeo.com	TRUE	/	TRUE	0	a	x
+.youtube.com	TRUE	/	TRUE	0	b	x
+"
+            .into(),
+        );
         h.get_by_label("Contas").click();
         settle(&mut h);
         save(&mut h, "accounts");
         h.get_by_label("Fechar").click();
         settle(&mut h);
+        h.state_mut().cookies = real;
 
         h.state_mut().url = "https://www.youtube.com/watch?v=jNQXAC9IVRw".into();
         h.state_mut().format = "MP3";
@@ -1147,6 +1169,7 @@ mod screenshots {
         settle(&mut h);
         save(&mut h, "download");
         let out = h.state().result.as_ref().unwrap();
+        assert!(out.error.is_none(), "{:?}", out.error);
         let path = &out.files[0];
         assert!(
             path.ends_with(".mp3") && std::path::Path::new(path).exists(),
