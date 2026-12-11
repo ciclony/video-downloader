@@ -274,13 +274,24 @@ fn js_runtime(c: &mut Command) {
 }
 
 fn first_error(stderr: &str) -> String {
-    stderr
-        .lines()
-        .find(|l| l.starts_with("ERROR"))
-        .or_else(|| stderr.lines().rfind(|l| !l.trim().is_empty()))
-        .unwrap_or("yt-dlp falhou")
-        .trim_start_matches("ERROR: ")
-        .to_string()
+    let lines: Vec<&str> = stderr.lines().collect();
+    let Some(i) = lines.iter().position(|l| l.starts_with("ERROR")) else {
+        return lines
+            .iter()
+            .rfind(|l| !l.trim().is_empty())
+            .unwrap_or(&"yt-dlp falhou")
+            .to_string();
+    };
+    let msg = lines[i].trim_start_matches("ERROR: ");
+    // errors like "[Errno 22] …" don't say which video; name the last one started
+    let url = lines[..i]
+        .iter()
+        .rev()
+        .find_map(|l| l.split_once("Extracting URL: ").map(|(_, u)| u.trim()));
+    match url {
+        Some(u) if !msg.starts_with('[') || msg.starts_with("[Errno") => format!("{msg} ({u})"),
+        _ => msg.to_string(),
+    }
 }
 
 /// Adds `--cookies` when there is a saved session; the returned temp file must outlive the run.
@@ -297,7 +308,14 @@ pub fn fetch_info(bin: &Path, url: &str, jar: Option<&str>) -> Result<Info, Stri
     let _tmp = with_cookies(&mut c, jar)?;
     js_runtime(&mut c);
     let out = c
-        .args(["-J", "--flat-playlist", "--no-warnings", "--", url])
+        .args([
+            "-J",
+            "--flat-playlist",
+            "--no-warnings",
+            "--encoding",
+            "utf-8",
+        ])
+        .args(["--", url])
         .output()
         .map_err(|e| e.to_string())?;
     if !out.status.success() {
@@ -451,35 +469,58 @@ fn format_args(format: &str, audio: &str, ffmpeg: bool) -> Vec<String> {
     } else {
         format!("[language^={audio}]")
     };
+    // video files keep the original track too ({O}): original first, the dub second
     let dub = |chain: &str| {
         if l.is_empty() {
             String::new()
         } else {
-            chain.replace("{L}", &l)
+            chain
+                .replace("{L}", &format!("{l}[format_note!*=original]"))
+                .replace("{O}", "[format_note*=original]")
         }
     };
     let lower = format.to_lowercase();
     let (selector, extra): (String, Vec<&str>) = match format {
         "MP4" if !ffmpeg => ("b[ext=mp4]/b".into(), vec![]), // no ffmpeg: single-file formats only
         "MP4" => (
-            dub("bv*[ext=mp4]+ba[ext=m4a]{L}/bv*+ba{L}/")
+            dub("bv*[ext=mp4]+ba[ext=m4a]{O}+ba[ext=m4a]{L}/bv*+ba{O}+ba{L}/")
                 + "bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/bv*+ba/b",
             vec!["--merge-output-format", "mp4"],
         ),
         "WEBM" => (
-            dub("bv*[ext=webm]+ba[ext=webm]{L}/") + "bv*[ext=webm]+ba[ext=webm]/b[ext=webm]",
+            dub("bv*[ext=webm]+ba[ext=webm]{O}+ba[ext=webm]{L}/")
+                + "bv*[ext=webm]+ba[ext=webm]/b[ext=webm]",
             vec!["--merge-output-format", "webm"],
         ),
         "MKV" => (
-            dub("bv*+ba{L}/") + "bv*+ba/b",
+            dub("bv*+ba{O}+ba{L}/") + "bv*+ba/b",
             vec!["--merge-output-format", "mkv", "--remux-video", "mkv"],
         ),
         _ => (
-            dub("ba{L}/") + "ba/b",
+            (if l.is_empty() {
+                String::new()
+            } else {
+                format!("ba{l}/")
+            }) + "ba/b",
             vec!["-x", "--audio-format", &lower, "--audio-quality", "0"],
         ),
     };
     let mut args = vec!["-f".to_string(), selector];
+    if !l.is_empty() && extra.contains(&"--merge-output-format") {
+        // the dub track gets its language and plays by default; when the video has no such
+        // dub there is no second track and ffmpeg ignores these
+        let lang: String = audio
+            .chars()
+            .take_while(char::is_ascii_alphabetic)
+            .collect();
+        args.extend([
+            "--audio-multistreams".into(),
+            "--postprocessor-args".into(),
+            format!(
+                "Merger+ffmpeg_o:-metadata:s:a:1 language={lang} -disposition:a:0 0 -disposition:a:1 default"
+            ),
+        ]);
+    }
     args.extend(extra.into_iter().map(String::from));
     args
 }
@@ -542,35 +583,35 @@ pub fn download(bin: &Path, job: &Job, mut on_progress: impl FnMut(Progress)) {
             });
         }
     };
-    match &job.list {
-        // a batch file: thousands of URLs would overflow the Windows command line
-        Some((_, urls)) => {
-            let batch = data_dir().join("batch.txt");
-            if let Err(e) = std::fs::create_dir_all(data_dir())
-                .and_then(|_| std::fs::write(&batch, urls.join("\n")))
-            {
-                let error = Some(format!("Não foi possível criar a lista de vídeos: {e}"));
-                return on_progress(Progress::Done {
-                    files: vec![],
-                    error,
-                    sub_failures: 0,
-                });
-            }
-            c.arg("-a").arg(batch);
+    // a batch file: thousands of URLs would overflow the Windows command line
+    if let Some((_, urls)) = &job.list {
+        let batch = data_dir().join("batch.txt");
+        if let Err(e) = std::fs::create_dir_all(data_dir())
+            .and_then(|_| std::fs::write(&batch, urls.join("\n")))
+        {
+            let error = Some(format!("Não foi possível criar a lista de vídeos: {e}"));
+            return on_progress(Progress::Done {
+                files: vec![],
+                error,
+                sub_failures: 0,
+            });
         }
-        None => {}
+        c.arg("-a").arg(batch);
     }
     if let Some(dir) = private_ffmpeg() {
         c.arg("--ffmpeg-location").arg(dir);
     }
     js_runtime(&mut c);
     c.args([
+        "--encoding",
+        "utf-8", // the Windows default (cp1252) mangles paths like "POV： You’re"
         "--newline",
         "--progress",
         "--color",
         "never",
         "--print",
-        "before_dl:NEXT",
+        // a bare word would be read as a field name (and print "NA")
+        "before_dl:NEXT|%(id)s",
         "--print",
         "after_move:FILE|%(filepath)s",
     ])
@@ -609,7 +650,7 @@ pub fn download(bin: &Path, job: &Job, mut on_progress: impl FnMut(Progress)) {
     {
         match parse_progress(&line) {
             Some((pct, detail)) => on_progress(Progress::Percent(pct, detail)),
-            None if line.trim() == "NEXT" => on_progress(Progress::Next),
+            None if line.starts_with("NEXT|") => on_progress(Progress::Next),
             None => {
                 // "NA": yt-dlp prints that for an empty field
                 if let Some(f) = line.trim().strip_prefix("FILE|").filter(|f| *f != "NA") {
@@ -702,21 +743,40 @@ mod tests {
     }
 
     #[test]
+    fn errors_name_the_video() {
+        let log = "[youtube] Extracting URL: https://y/a
+ERROR: [Errno 22] Invalid argument
+";
+        assert_eq!(
+            first_error(log),
+            "[Errno 22] Invalid argument (https://y/a)"
+        );
+        let log = "[youtube] Extracting URL: https://y/a
+ERROR: [youtube] a: Video unavailable
+";
+        assert_eq!(first_error(log), "[youtube] a: Video unavailable");
+    }
+
+    #[test]
     fn format_selectors() {
         assert_eq!(
             format_args("MP3", "", true)[..4],
             ["-f", "ba/b", "-x", "--audio-format"]
         );
         assert_eq!(format_args("MP4", "pt", false), ["-f", "b[ext=mp4]/b"]);
-        // a dub is preferred, the original track is the fallback
+        // the dub comes first and the original rides along; without a dub, the original only
         assert_eq!(
-            format_args("MKV", "pt", true)[1],
-            "bv*+ba[language^=pt]/bv*+ba/b"
+            format_args("MKV", "pt", true)[1..3],
+            [
+                "bv*+ba[format_note*=original]+ba[language^=pt][format_note!*=original]/bv*+ba/b",
+                "--audio-multistreams"
+            ]
         );
-        assert!(
-            format_args("MP4", "pt", true)[1]
-                .starts_with("bv*[ext=mp4]+ba[ext=m4a][language^=pt]/")
+        assert_eq!(
+            format_args("MKV", "", true)[1..3],
+            ["bv*+ba/b", "--merge-output-format"]
         );
+        assert_eq!(format_args("MP3", "pt", true)[1], "ba[language^=pt]/ba/b");
     }
 
     #[test]
@@ -825,13 +885,18 @@ mod live {
             .args([
                 "--no-warnings",
                 "--print",
-                "%(format_id)s|%(language)s",
+                "%(requested_formats.2.language)s|%(requested_formats.1.format_note)s",
                 "--",
                 url,
             ])
             .output()
             .unwrap();
         let chosen = String::from_utf8_lossy(&out.stdout);
-        assert!(chosen.trim().ends_with("|pt"), "picked: {chosen}");
+        // original kept as the first track, the dub second
+        let (dub, original) = chosen.trim().split_once('|').unwrap();
+        assert!(
+            dub == "pt" && original.contains("original"),
+            "picked: {chosen}"
+        );
     }
 }
